@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { filterOutput } from "./filter.ts";
+import type { Completion, PendingLease, PendingScope } from "./pending-protocol.ts";
 
 export const TAIL_BYTES = 50 * 1024;
 const LOG_BYTES = 16 * 1024 * 1024;
@@ -25,6 +26,8 @@ export interface StartOptions {
   toolCallId: string; command: string; displayCommand?: string; cwd: string; shell: string; shellArgs: string[];
   env?: NodeJS.ProcessEnv; timeout?: number; background?: boolean; waitFor?: string;
   signal?: AbortSignal; autoPromoteMs?: number;
+  // Captured at execute entry, before spawn; never rebound on promotion or reload.
+  managed?: { scope: PendingScope; completion(snapshot: Snapshot, hidden: boolean): Completion };
 }
 interface Binding {
   persist(snapshot: Snapshot): void;
@@ -90,6 +93,9 @@ export class Job {
   private resultResolved = false;
   private resolveDone!: (snapshot: Snapshot) => void;
   private resolveResult!: (snapshot: Snapshot) => void;
+  private rejectResult!: (error: Error) => void;
+  private lease?: PendingLease;
+  private promotionFailed = false;
   private deadline?: ReturnType<typeof setTimeout>;
   private promotion?: ReturnType<typeof setTimeout>;
   private drain?: ReturnType<typeof setTimeout>;
@@ -103,7 +109,7 @@ export class Job {
   constructor(readonly options: StartOptions, private runtime: Runtime) {
     this.output = new Output(join(runtime.directory, `${this.startedAt}-${process.pid}-${randomUUID()}.log`), runtime.logCap);
     this.done = new Promise(resolve => { this.resolveDone = resolve; });
-    this.result = new Promise(resolve => { this.resolveResult = resolve; });
+    this.result = new Promise((resolve, reject) => { this.resolveResult = resolve; this.rejectResult = reject; });
   }
   get completed() { return this.settled; }
   snapshot(): Snapshot {
@@ -160,7 +166,27 @@ export class Job {
     } catch (error) { this.error = String(error); this.finish("failed"); }
   }
   promote() {
-    if (this.settled || this.exited || this.background || this.termination || this.status !== "running") return false;
+    if (this.settled || this.exited || this.background || this.promotionFailed || this.termination || this.status !== "running") return false;
+    try {
+      this.lease = this.options.managed?.scope.register({ producer: "background-bash", key: this.options.toolCallId,
+        label: `bash ${this.id}: ${(this.options.displayCommand ?? this.options.command).slice(0, 160)}`,
+        cleanup: async () => {
+          await this.stop();
+          return this.probeGroup() ? { status: "unconfirmed", diagnostic: this.error ?? `Process group cleanup: ${this.killOutcome}` } : { status: "clean" };
+        } });
+      if (this.options.managed && (!this.lease || typeof this.lease.complete !== "function" || typeof this.lease.fail !== "function")) throw new Error("Invalid pending-work lease");
+    } catch (error) {
+      // Promotion runs in timers and stream callbacks too. Fail transactionally,
+      // stop the group, and reject the tool result instead of releasing an ack.
+      this.promotionFailed = true;
+      this.error = `Background promotion failed: ${String(error)}`;
+      try { this.options.managed?.scope.fail(this.error); } catch { /* No standalone fallback. */ }
+      void this.stop().catch(stopError => { this.error += `; cleanup: ${String(stopError)}`; }).finally(() => {
+        this.resultResolved = true;
+        this.rejectResult(new Error(this.error));
+      });
+      return false;
+    }
     this.background = true;
     clearTimeout(this.promotion);
     this.removeAbort();
@@ -169,9 +195,19 @@ export class Job {
     return true;
   }
   private release() {
-    if (this.resultResolved) return;
+    if (this.resultResolved || this.promotionFailed) return;
     this.resultResolved = true;
     this.resolveResult(this.snapshot());
+  }
+  completeManaged(): void {
+    if (!this.lease || this.queued) return;
+    try {
+      const result = this.lease.complete(this.options.managed!.completion(this.snapshot(), this.suppressNotification));
+      if (!["accepted", "duplicate", "closed"].includes(result)) throw new Error("Invalid pending-work completion acknowledgement");
+      this.queued = true; // Closed is terminal too, never reroute to standalone.
+    } catch (error) {
+      try { this.lease.fail(`Cannot deliver bash completion: ${String(error)}`); } catch { /* Host owns failure. */ }
+    }
   }
   /** ESRCH permanently relinquishes this pgid. Never reacquire a potentially recycled id. */
   probeGroup(): boolean {
@@ -345,11 +381,12 @@ export class Runtime {
     try { this.prune(job.output.path); } catch (error) { this.lastError = `Log retention failed: ${String(error)}`; }
   }
   private flush(job: Job) {
+    if (job.options.managed) job.completeManaged();
     if (!this.binding) return;
     try {
       const snapshot = job.snapshot();
       if (!job.persisted) { this.binding.persist(snapshot); job.persisted = true; }
-      if (job.background && !job.suppressNotification && !job.queued) {
+      if (!job.options.managed && job.background && !job.suppressNotification && !job.queued) {
         this.binding.notify(snapshot);
         job.queued = true;
       }

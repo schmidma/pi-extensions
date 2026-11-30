@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { card, completionCard, saveResult, summary } from "./render.ts";
 import { ENTRY_TYPE, MESSAGE_TYPE, Runtime, snapshotFrom, type Snapshot } from "./runtime.ts";
 import { bashSchema, outputSchema, tasksSchema, killSchema, bashData, stateData, taskData } from "./contracts.ts";
+import { discoverPending, type PendingScope } from "./pending-protocol.ts";
 
 // Versioned, same-process ownership only. Reload replaces bindings, never child processes.
 const registryKey = Symbol.for("pi-extensions.background-bash.runtime.v1");
@@ -29,6 +30,11 @@ function environment(ctx: ExtensionContext, thinkingLevel?: string) {
 }
 
 export default function backgroundBash(pi: ExtensionAPI) {
+  // Always install the override, even when discovery fails: a factory throw can
+  // reveal Pi's ordinary bash tool and silently drop required ownership.
+  const discovery = discoverPending(pi.events);
+  const managed = discovery.mode === "managed";
+  const managedGuidance = "Background tasks belong to this subagent run and must finish before its report can be published. Stop persistent services with bash_kill before finishing; waitFor indicates readiness only, not completion.";
   let runtime: Runtime | undefined;
   let identity: string | undefined;
   let bindingToken = {};
@@ -64,7 +70,11 @@ export default function backgroundBash(pi: ExtensionAPI) {
     });
   };
   const current = (ctx: ExtensionContext) => {
-    if (identity !== keyFor(ctx)) throw new Error("Background bash session is not bound");
+    if (discovery.mode === "fault") throw new Error(discovery.diagnostic);
+    if (identity !== keyFor(ctx)) {
+      if (discovery.mode === "managed") discovery.endpoint.fail("Background bash session identity changed");
+      throw new Error("Background bash session is not bound");
+    }
     if (!runtime) {
       runtime = new Runtime();
       registry.set(identity, runtime);
@@ -74,8 +84,9 @@ export default function backgroundBash(pi: ExtensionAPI) {
   };
   pi.on("session_start", (_event, ctx) => bind(ctx));
   pi.on("session_shutdown", async event => {
-    if (event.reason === "reload") runtime?.unbind();
+    if (event.reason === "reload" && !managed) runtime?.unbind();
     else {
+      if (event.reason === "reload" && discovery.mode === "managed") discovery.endpoint.fail("Independent managed-child reload is unsupported");
       await runtime?.shutdown();
       if (identity) registry.delete(identity);
     }
@@ -86,6 +97,7 @@ export default function backgroundBash(pi: ExtensionAPI) {
   });
   pi.on("session_tree", async (_event, ctx) => {
     // Navigation has already changed the active branch. Never append old jobs' finals there.
+    if (discovery.mode === "managed") discovery.endpoint.fail("Managed-child navigation is unsupported");
     runtime?.unbind();
     await runtime?.shutdown();
     if (identity) registry.delete(identity);
@@ -93,23 +105,37 @@ export default function backgroundBash(pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: "bash", label: "bash", renderShell: "self", outputSchema: bashSchema,
-    description: "Execute a bash command in the current working directory. Output is limited to the last 2000 lines or 50KB; disk logs are capped at 16MB. Optional timeout in seconds, with no default deadline. background:true returns a task id immediately. Otherwise commands auto-background after 120 seconds unless timeout is set or the command starts with sleep. waitFor releases the call on a literal output match. Explicit timeouts still apply after backgrounding. Completion arrives automatically; do not poll or sleep to wait for it.",
+    description: "Execute a bash command in the current working directory. Output is limited to the last 2000 lines or 50KB; disk logs are capped at 16MB. Optional timeout in seconds, with no default deadline. background:true returns a task id immediately. Otherwise commands auto-background after 120 seconds unless timeout is set or the command starts with sleep. waitFor releases the call on a literal output match. Explicit timeouts still apply after backgrounding. Completion arrives automatically; do not poll or sleep to wait for it." + (managed ? ` ${managedGuidance}` : ""),
     promptSnippet: "Execute shell commands, optionally in the background",
-    promptGuidelines: ["Use background:true for long-running commands when other work can proceed. Completion is delivered automatically; do not repeatedly poll bash_output to wait.", "You can inspect PI_* environment variables for current model and session details."],
+    promptGuidelines: ["Use background:true for long-running commands when other work can proceed. Completion is delivered automatically; do not repeatedly poll bash_output to wait.", "You can inspect PI_* environment variables for current model and session details.", ...(managed ? [managedGuidance] : [])],
     parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()),
       background: Type.Optional(Type.Boolean()), waitFor: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })) }),
     async execute(toolCallId, args, signal, onUpdate, ctx) {
+      if (discovery.mode === "fault") throw new Error(discovery.diagnostic);
+      let scope: PendingScope | undefined;
+      if (discovery.mode === "managed") {
+        try {
+          scope = discovery.endpoint.acquireScope();
+          if (!scope || typeof scope.register !== "function" || typeof scope.fail !== "function") throw new Error("Invalid pending-work scope");
+        } catch (error) {
+          try { discovery.endpoint.fail(`Cannot acquire bash scope: ${String(error)}`); } catch { /* Installed override remains fail-closed. */ }
+          throw error;
+        }
+      }
       if (args.background && args.waitFor) throw new Error("Use background or waitFor, not both");
       const settings = pi.getSettings();
       const shell = getShellConfig(SettingsManager.inMemory(settings).getShellPath());
       const command = settings.shellCommandPrefix ? `${settings.shellCommandPrefix}\n${args.command}` : args.command;
       const rt = current(ctx);
       const job = rt.start({ ...args, command, displayCommand: args.command, toolCallId, cwd: ctx.cwd, signal,
-        shell: shell.shell, shellArgs: shell.args, env: environment(ctx, ctx.thinkingLevel) });
+        shell: shell.shell, shellArgs: shell.args, env: environment(ctx, ctx.thinkingLevel),
+        ...(scope ? { managed: { scope, completion: (snapshot: Snapshot, hidden: boolean) => ({ customType: MESSAGE_TYPE, display: !hidden,
+          content: `Background bash task completed: ${summary(snapshot)}\nCommand: ${snapshot.command.slice(0, 1024)}\n${tail(snapshot.output, 8192) || "(no output)"}\nLog: ${snapshot.logPath}${snapshot.bytes > snapshot.logBytes ? " (capped)" : ""}`,
+          details: { ...snapshot, output: tail(snapshot.output, 8192) } }) } } : {}) });
       onUpdate?.(textResult("", job.snapshot()));
       const snapshot = await job.result;
       if (snapshot.background && snapshot.status === "running") {
-        return { ...textResult(`Task ${snapshot.id} is running in the background. Completion will be delivered automatically.\n${snapshot.output || "(no output yet)"}`, snapshot),
+        return { ...textResult(`Task ${snapshot.id} is running in the background. Completion will be delivered automatically.${managed ? ` ${managedGuidance}` : ""}\n${snapshot.output || "(no output yet)"}`, snapshot),
           structuredContent: bashData(snapshot, rt.structuredOutput(job)) };
       }
       return { ...textResult(resultText(snapshot), snapshot),
@@ -157,7 +183,7 @@ export default function backgroundBash(pi: ExtensionAPI) {
         structuredContent: { tasks: jobs.map(taskData) } };
     },
   });
-  pi.registerTool({ name: "bash_kill", label: "bash kill", outputSchema: killSchema, description: "Stop a task's process group with SIGTERM, then SIGKILL after 3 seconds. Suppresses its automatic completion notification.",
+  pi.registerTool({ name: "bash_kill", label: "bash kill", outputSchema: killSchema, description: "Stop a task's process group with SIGTERM, then SIGKILL after 3 seconds. " + (managed ? "Terminal results are still consumed by this run through a hidden completion." : "Suppresses its automatic completion notification."),
     parameters: Type.Object({ id: Type.String() }), async execute(_id, args, _signal, _update, ctx) {
       const job = current(ctx).find(args.id);
       job.suppressNotification = true;

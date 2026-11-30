@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { Type } from "typebox";
 import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, initTheme, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, AgentSession, type ExtensionContext, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -20,7 +19,7 @@ beforeAll(() => { globalThis.fetch = (() => { throw new Error("Network access is
 afterAll(() => { globalThis.fetch = originalFetch; });
 const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
-const temporary = () => { const directory = mkdtempSync(join(tmpdir(), "pi-native-child-")); directories.push(directory); return directory; };
+const temporary = () => { const directory = mkdtempSync("/var/tmp/pi-native-child-"); directories.push(directory); return directory; };
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -77,6 +76,290 @@ async function setup() {
 function taskRun(boundary: string | null, prompt: string, id = "i-test"): RunRecord {
   return { id, agentId: "s-fixture", parentId: "root", parentRunId: null, receiverRunId: null, phase: "running", generation: 1, prompt, boundary, startedAt: new Date().toISOString(), delivered: false };
 }
+
+async function managedBashFixture() {
+  const f = await setup();
+  const entry = new URL("../../background-bash/extensions/background-bash/index.ts", import.meta.url).pathname;
+  writeFileSync(join(f.directory, "settings.json"), JSON.stringify({ retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: "off", extensions: [entry] }));
+  const manager = SessionManager.create(f.directory, join(f.directory, "root"));
+  manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+  const service = new Coordinator(new SubagentStore(f.directory, rootIdentity(manager)), f.factory);
+  const binding = { manager, idle: () => false, pending: () => false, send: () => {}, error: (error: unknown) => { throw error; } };
+  service.attach(binding, f.factory);
+  const ack = await service.invoke("managed bash task", { subagent: f.record });
+  const child = service.runtime(ack.agentId)!;
+  const native = (child as any).session as AgentSession;
+  const run = service.store.state.runs[ack.runId];
+  const until = (predicate: () => boolean) => bounded(new Promise<void>(resolve => {
+    if (predicate()) return resolve();
+    const off = service.subscribe(() => { if (predicate()) { off(); resolve(); } });
+  }));
+  return { ...f, service, binding, ack, child, native, run, until };
+}
+
+for (const waitFor of [false, true]) test(`actual background-bash pair withholds final until consumed; readiness=${waitFor}, root rebind preserves ownership`, async () => {
+  const f = await managedBashFixture();
+  try {
+    const gate = join(f.directory, "complete-job");
+    const first = await bounded(f.fake.next());
+    expect(JSON.stringify(first.context)).toContain("Stop persistent services");
+    first.finish("", "toolUse", [{ type: "toolCall", id: "managed-job", name: "bash", arguments: {
+      command: `printf READY; while [ ! -f '${gate}' ]; do sleep .01; done; printf MANAGED-COMPLETION; exit 7`,
+      ...(waitFor ? { waitFor: "READY" } : { background: true }),
+    } }]);
+    const afterTool = await bounded(f.fake.next());
+    expect(JSON.stringify(afterTool.context)).toContain("readiness only");
+    afterTool.finish("provisional report");
+    await f.until(() => f.run.phase === "waiting");
+    expect(f.run.outcome).toBeUndefined();
+    expect(f.service.beforeSettle()).toBeUndefined();
+    expect(f.fake.calls()).toBe(2); // No polling requests while the group runs.
+    f.service.detach(); f.service.attach(f.binding, f.factory);
+    expect(f.service.runtime(f.ack.agentId)).toBe(f.child);
+    f.service.steer(f.ack.agentId, "guidance while the job runs");
+    const guided = await bounded(f.fake.next());
+    expect(JSON.stringify(guided.context)).toContain("guidance while the job runs");
+    guided.finish("guided but still waiting");
+    await f.until(() => f.run.phase === "waiting");
+    writeFileSync(gate, "finish");
+    const receiving = await bounded(f.fake.next());
+    expect(JSON.stringify(receiving.context)).toContain("[Pending work completion pending-");
+    expect(JSON.stringify(receiving.context)).toContain("exit 7");
+    expect(f.run.outcome).toBeUndefined();
+    const receipt = f.native.sessionManager.getEntries().filter(entry => entry.type === "custom_message" && (entry.details as any)?.pendingWorkId);
+    expect(receipt).toHaveLength(1);
+    expect(readFileSync(f.record.sessionFile || f.service.records[0].sessionFile, "utf8")).toContain((receipt[0] as any).details.pendingWorkId);
+    receiving.finish("final after completion");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("completed");
+    expect(f.run.outcome?.text).toContain("provisional report");
+    expect(f.run.outcome?.text).toContain("final after completion");
+    expect(f.service.beforeSettle()?.entries).toHaveLength(1);
+    const scope = f.child.pending!.endpoint;
+    expect(() => scope.acquireScope()).toThrow("No open");
+    const resumed = await f.service.invoke("new work", { resume: f.ack.agentId });
+    (await bounded(f.fake.next())).finish("fresh run");
+    await f.until(() => !!f.service.store.state.runs[resumed.runId].outcome);
+    expect(f.service.runtime(f.ack.agentId)).toBe(f.child); // Clean runtime can be reused.
+  } finally { await f.service.shutdown(); }
+});
+
+for (const mode of ["kill", "timeout"] as const) test(`managed ${mode} remains completion data, including hidden kill consumption`, async () => {
+  const f = await managedBashFixture();
+  try {
+    (await bounded(f.fake.next())).finish("", "toolUse", [{ type: "toolCall", id: "managed-stop", name: "bash", arguments: {
+      command: "exec sleep 30", background: true, ...(mode === "timeout" ? { timeout: .12 } : {}),
+    } }]);
+    const after = await bounded(f.fake.next());
+    if (mode === "kill") {
+      const result = f.native.sessionManager.getEntries().find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "managed-stop") as any;
+      after.finish("", "toolUse", [{ type: "toolCall", id: "kill-owned", name: "bash_kill", arguments: { id: result.message.details.id } }]);
+    } else after.finish("wait for timeout");
+    const completion = await bounded(f.fake.next());
+    expect(JSON.stringify(completion.context)).toContain("[Pending work completion pending-");
+    expect(JSON.stringify(completion.context)).toContain(mode === "kill" ? "killed" : "timeout");
+    const receipt = f.native.sessionManager.getEntries().find(entry => entry.type === "custom_message" && (entry.details as any)?.pendingWorkId) as any;
+    expect(receipt.display).toBe(mode !== "kill");
+    completion.finish("processed terminal result");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("completed");
+  } finally { await f.service.shutdown(); }
+});
+
+for (const failure of ["context", "provider"] as const) test(`pending completion ${failure} failure never succeeds and warm resume creates a fresh runtime`, async () => {
+  const f = await managedBashFixture();
+  try {
+    (await bounded(f.fake.next())).finish("", "toolUse", [{ type: "toolCall", id: "pending-failure", name: "bash", arguments: { command: "exec sleep .1", background: true } }]);
+    const after = await bounded(f.fake.next());
+    if (failure === "context") {
+      const transform = f.native.agent.transformContext;
+      f.native.agent.transformContext = async (messages, signal) => (await transform?.(messages, signal) ?? messages)
+        .filter(message => message.role !== "custom" || !(message.details as any)?.pendingWorkId);
+    }
+    after.finish("premature final");
+    if (failure === "provider") (await bounded(f.fake.next())).finish("provider failed", "error");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("error");
+    expect(f.run.outcome?.text).toBe("");
+    expect(f.service.runtime(f.ack.agentId)).toBeUndefined();
+    const resumed = await f.service.invoke("recover", { resume: f.ack.agentId });
+    expect(f.service.runtime(f.ack.agentId)).not.toBe(f.child);
+    (await bounded(f.fake.next())).finish("recovered without reattaching jobs");
+    await f.until(() => !!f.service.store.state.runs[resumed.runId].outcome);
+    expect(f.service.store.state.runs[resumed.runId].outcome?.status).toBe("completed");
+  } finally { await f.service.shutdown(); }
+});
+
+test("pending work and descendant reports share one logical run without cross-child discovery", async () => {
+  const f = await managedBashFixture();
+  try {
+    const gate = join(f.directory, "finish-with-descendant");
+    (await bounded(f.fake.next())).finish("", "toolUse", [{ type: "toolCall", id: "with-descendant", name: "bash", arguments: {
+      command: `while [ ! -f '${gate}' ]; do sleep .01; done; printf owned-job-result`, background: true,
+    } }]);
+    const ownerResponse = await bounded(f.fake.next());
+    const child = await f.service.invoke("nested work", { subagent: { ...f.record, name: "Nested" } }, f.ack);
+    const nested = f.service.runtime(child.agentId)!;
+    expect(nested.pending).not.toBe(f.child.pending);
+    expect(nested.pending?.pending).toBe(false);
+    (await bounded(f.fake.next())).finish("nested full report");
+    await f.until(() => !!f.service.store.state.runs[child.runId].outcome);
+    ownerResponse.finish("provisional owner");
+    const report = await bounded(f.fake.next());
+    expect(JSON.stringify(report.context)).toContain("nested full report");
+    report.finish("processed descendant but job still running");
+    await f.until(() => f.run.phase === "waiting");
+    expect(f.service.store.state.runs[child.runId].processedBy?.runId).toBe(f.ack.runId);
+    expect(f.run.outcome).toBeUndefined();
+    writeFileSync(gate, "finish");
+    const job = await bounded(f.fake.next());
+    expect(JSON.stringify(job.context)).toContain("[Pending work completion pending-");
+    job.finish("all obligations processed");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("completed");
+  } finally { await f.service.shutdown(); }
+});
+
+for (const guidance of [false, true]) test(`completions after the actionable settle hook share one non-overlapping coordinator cycle; guidance=${guidance}`, async () => {
+  const f = await managedBashFixture();
+  const entered = deferred<void>(), release = deferred<void>(), completed = deferred<void>();
+  const acquire = f.child.pending!.endpoint.acquireScope;
+  f.child.pending!.endpoint.acquireScope = () => {
+    const scope = acquire();
+    return { ...scope, register(work) {
+      const lease = scope.register(work);
+      return { ...lease, complete(message) { const result = lease.complete(message); completed.resolve(); return result; } };
+    } };
+  };
+  const emit = f.native.extensionRunner.emitBoundary.bind(f.native.extensionRunner);
+  let gated = false;
+  const boundary = spyOn(f.native.extensionRunner, "emitBoundary").mockImplementation(async (...args) => {
+    const result = await emit(...args);
+    if (args[0].type === "agent_before_settle" && !gated) { gated = true; entered.resolve(); await release.promise; }
+    return result;
+  });
+  try {
+    const gate = join(f.directory, "finish-at-boundary");
+    const first = await bounded(f.fake.next());
+    const extra = f.child.pending!.endpoint.acquireScope().register({ producer: "fixture", key: "batched", label: "batched completion", cleanup: async () => ({ status: "clean" }) });
+    first.finish("", "toolUse", [{ type: "toolCall", id: "settle-job", name: "bash", arguments: {
+      command: `while [ ! -f '${gate}' ]; do sleep .01; done; printf boundary-result`, background: true,
+    } }]);
+    (await bounded(f.fake.next())).finish("boundary provisional");
+    await bounded(entered.promise);
+    writeFileSync(gate, "finish");
+    await bounded(completed.promise);
+    extra.complete({ customType: "fixture", content: "second boundary completion", display: false });
+    if (guidance) f.service.steer(f.ack.agentId, "boundary guidance");
+    expect(f.fake.calls()).toBe(2); // Native prompt still owns its reservation.
+    expect(f.run.outcome).toBeUndefined();
+    release.resolve();
+    const continuation = await bounded(f.fake.next());
+    expect(JSON.stringify(continuation.context)).toContain("[Pending work completion pending-");
+    expect(JSON.stringify(continuation.context)).toContain("boundary-result");
+    expect(JSON.stringify(continuation.context)).toContain("second boundary completion");
+    const users = f.native.sessionManager.getEntries().flatMap(entry => entry.type === "message" && entry.message.role === "user" ?
+      [typeof entry.message.content === "string" ? entry.message.content : entry.message.content.filter(block => block.type === "text").map(block => block.text).join("\n")] : []);
+    expect(users).toEqual(guidance ? [f.run.prompt, "boundary guidance"] : [f.run.prompt]);
+    expect(f.native.sessionManager.getEntries().filter(entry => entry.type === "custom_message" && (entry.details as any)?.pendingWorkId)).toHaveLength(2);
+    expect(f.run.outcome).toBeUndefined();
+    continuation.finish("processed boundary completion");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("completed");
+    expect(f.run.outcome?.text).toBe(guidance ?
+      "[Assistant message 1]\nboundary provisional\n\n[User input / continuation]\nboundary guidance\n\n[Assistant message 2]\nprocessed boundary completion" :
+      "[Assistant message 1]\nboundary provisional\n\n[Assistant message 2]\nprocessed boundary completion");
+    expect(f.child.pending!.pending).toBe(false);
+    expect(f.fake.calls()).toBe(3);
+  } finally { release.resolve(); boundary.mockRestore(); await f.service.shutdown(); }
+});
+
+for (const confirmed of [true, false]) test(`terminal publication reserves and awaits owned cleanup; confirmed=${confirmed}`, async () => {
+  const f = await managedBashFixture();
+  const entered = deferred<void>(), release = deferred<void>();
+  try {
+    const first = await bounded(f.fake.next());
+    const lease = f.child.pending!.endpoint.acquireScope().register({ producer: "fixture", key: "owned", label: "owned resource", cleanup: async () => {
+      entered.resolve(); await release.promise; return confirmed ? { status: "clean" } : { status: "unconfirmed", diagnostic: "group remains" };
+    } });
+    lease.complete({ customType: "fixture", content: "resource result", display: false });
+    first.finish("provisional");
+    (await bounded(f.fake.next())).finish("ready to finish");
+    await bounded(entered.promise);
+    expect(f.run.outcome).toBeUndefined();
+    expect(f.service.beforeSettle()).toBeUndefined();
+    expect(() => f.service.steer(f.ack.agentId, "too late")).toThrow("shutting down");
+    await expect(f.service.invoke("too early", { resume: f.ack.agentId })).rejects.toThrow("open run");
+    release.resolve();
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe(confirmed ? "completed" : "error");
+    if (!confirmed) expect(f.run.outcome?.diagnostic).toContain("group remains");
+  } finally { release.resolve(); await f.service.shutdown(); }
+});
+
+test("shutdown of a waiting managed run closes jobs without hanging or issuing a late turn", async () => {
+  const f = await managedBashFixture();
+  (await bounded(f.fake.next())).finish("", "toolUse", [{ type: "toolCall", id: "pending-shutdown", name: "bash", arguments: { command: "exec sleep 30", background: true } }]);
+  (await bounded(f.fake.next())).finish("waiting");
+  await f.until(() => f.run.phase === "waiting");
+  const stale = f.child.pending!.endpoint.acquireScope();
+  await bounded(f.service.shutdown());
+  expect(f.run.outcome?.status).toBe("interrupted");
+  expect(f.fake.calls()).toBe(2);
+  expect(() => stale.register({ producer: "test", key: "late", label: "late", cleanup: async () => ({ status: "clean" }) })).toThrow("stale");
+});
+
+test("pending-work fault wakes a waiting run without inventing input or losing its diagnostic", async () => {
+  const f = await managedBashFixture();
+  try {
+    const first = await bounded(f.fake.next());
+    const scope = f.child.pending!.endpoint.acquireScope();
+    scope.register({ producer: "fixture", key: "fault", label: "faulted work", cleanup: async () => ({ status: "clean" }) });
+    first.finish("waiting for work");
+    await f.until(() => f.run.phase === "waiting");
+    scope.fail("fixture protocol fault");
+    await f.until(() => !!f.run.outcome);
+    expect(f.run.outcome?.status).toBe("error");
+    expect(f.run.outcome?.diagnostic).toContain("Pending work failed: fixture protocol fault");
+    expect(f.run.outcome?.text).toBe("");
+    expect(f.fake.calls()).toBe(1);
+    expect(f.native.sessionManager.getEntries().filter(entry => entry.type === "message" && entry.message.role === "user")).toHaveLength(1);
+  } finally { await f.service.shutdown(); }
+});
+
+test("empty continuation fails without a synthetic prompt or reusing an earlier response", async () => {
+  const f = await setup();
+  const child = await f.factory.create(f.record, join(f.directory, "children"), false);
+  try {
+    const logical = taskRun(child.boundary, "original task");
+    const initial = child.run(logical);
+    (await bounded(f.fake.next())).finish("earlier response");
+    expect((await bounded(initial)).status).toBe("completed");
+    const outcome = await bounded(child.continueCycle!(logical, [], []));
+    expect(outcome.status).toBe("error");
+    expect(outcome.text).toBe("");
+    expect(outcome.diagnostic).toContain("No completion entries or guidance");
+    expect(f.fake.calls()).toBe(1);
+    expect(child.idle).toBe(true);
+  } finally { await child.shutdown(); }
+});
+
+test("unsupported child reload between runs cannot reuse a disposed runtime on warm resume", async () => {
+  const f = await managedBashFixture();
+  try {
+    (await bounded(f.fake.next())).finish("first completed run");
+    await f.until(() => !!f.run.outcome);
+    await f.native.reload();
+    expect(f.child.reusable).toBe(false);
+    const resumed = await f.service.invoke("resume after unsupported reload", { resume: f.ack.agentId });
+    expect(f.service.runtime(f.ack.agentId)).not.toBe(f.child);
+    const request = await bounded(f.fake.next());
+    expect(JSON.stringify(request.context)).toContain("first completed run");
+    request.finish("fresh runtime completed");
+    await f.until(() => !!f.service.store.state.runs[resumed.runId].outcome);
+    expect(f.service.store.state.runs[resumed.runId].outcome?.status).toBe("completed");
+  } finally { await f.service.shutdown(); }
+});
 
 test("native SDK child inherits global extensions, native default tools, parent trust, skills, and durable cold context", async () => {
   const f = await setup();
@@ -254,7 +537,7 @@ test("native failed stop reason, aborted and empty final responses never reuse o
   (await f.fake.next()).finish("failure only", "error");
   const failed = await run;
   expect(failed.status).toBe("error");
-  expect(failed.text).toBe("failure only");
+  expect(failed.text).toBe(""); // Failed partial prose stays in the native transcript, not the report.
   run = child.run(taskRun(child.boundary, "empty"));
   (await f.fake.next()).finish("");
   expect((await run).text).toBe("");
@@ -380,19 +663,67 @@ test("child cache warming stays off after resource loading and warm/cold resume"
   await resumed.shutdown();
 });
 
-test("native steering continues this run and terminal steering cannot leak to resume", async () => {
+test("native full review, queued guidance and addendum are batched in order; resume excludes the prior run", async () => {
   const f = await setup();
   const child = await f.factory.create(f.record, join(f.directory, "children"), false);
-  const run = child.run(taskRun(child.boundary, "task"));
-  const first = await f.fake.next();
-  child.steer("steer this run");
-  first.finish("provisional chatter");
-  const next = await f.fake.next();
-  expect(JSON.stringify(next.context.messages)).toContain("steer this run");
-  next.finish("final report only");
-  expect((await run).text).toBe("final report only");
-  expect(child.steer("late")).toBe(false);
-  await child.shutdown();
+  try {
+    const run = child.run(taskRun(child.boundary, "task"));
+    const first = await f.fake.next();
+    expect(child.steer("steer this run")).toBe(true);
+    const review = `FULL REVIEW\n${"detailed finding\n".repeat(1000)}`;
+    first.finish("", "stop", [{ type: "text", text: review }, { type: "thinking", thinking: "private reasoning" }]);
+    const next = await f.fake.next();
+    expect(JSON.stringify(next.context.messages)).toContain("steer this run");
+    next.finish("short addendum");
+    const outcome = await run;
+    expect(outcome.status).toBe("completed");
+    expect(outcome.text).toBe(`[Assistant message 1]\n${review}\n\n[User input / continuation]\nsteer this run\n\n[Assistant message 2]\nshort addendum`);
+    expect(child.steer("late")).toBe(false);
+    child.marker("i-test", outcome);
+    const resumed = child.run(taskRun(child.boundary, "follow up", "i-resumed"));
+    const followUp = await f.fake.next();
+    expect(JSON.stringify(followUp.context.messages)).toContain("FULL REVIEW");
+    expect(JSON.stringify(followUp.context.messages)).not.toContain('"late"');
+    followUp.finish("new run only");
+    expect((await resumed).text).toBe("new run only");
+  } finally { await child.shutdown(); }
+});
+
+for (const cold of [false, true]) test(`branch navigation cannot include abandoned prior runs or reuse their terminal response; cold=${cold}`, async () => {
+  const f = await setup();
+  mkdirSync(join(f.directory, "extensions"));
+  writeFileSync(join(f.directory, "extensions/handled.ts"), `export default pi => pi.on("input", event => event.text === "handled" ? { action: "handled" } : undefined);`);
+  let child = await f.factory.create(f.record, join(f.directory, "children"), false);
+  try {
+    let run = child.run(taskRun(child.boundary, "first", "i-first"));
+    (await f.fake.next()).finish("first run answer");
+    child.marker("i-first", await run);
+    const firstMarker = child.boundary!;
+    run = child.run(taskRun(child.boundary, "second", "i-second"));
+    (await f.fake.next()).finish("abandoned second run answer");
+    child.marker("i-second", await run);
+    if (cold) {
+      await child.shutdown();
+      child = await f.factory.create(f.record, join(f.directory, "children"), true);
+    }
+    const manager = ((child as any).session as AgentSession).sessionManager;
+    manager.branch(firstMarker);
+    run = child.run(taskRun(child.boundary, "third", "i-third"));
+    (await f.fake.next()).finish("third run answer only");
+    const outcome = await run;
+    expect(outcome.status).toBe("completed");
+    expect(outcome.text).toBe("third run answer only");
+    child.marker("i-third", outcome);
+
+    // A branch leaf also cannot make an input-only cycle reuse an old terminal.
+    manager.branch(firstMarker);
+    const calls = f.fake.calls();
+    const handled = await child.run(taskRun(child.boundary, "handled", "i-handled"));
+    expect(handled.status).toBe("error");
+    expect(handled.text).toBe("");
+    expect(handled.diagnostic).toContain("No canonical assistant response");
+    expect(f.fake.calls()).toBe(calls);
+  } finally { await child.shutdown(); }
 });
 
 test("native steering accepted during prompt preflight remains in the same run", async () => {
@@ -403,8 +734,101 @@ test("native steering accepted during prompt preflight remains in the same run",
   const first = await f.fake.next();
   expect(JSON.stringify(first.context.messages)).toContain("early guidance");
   first.finish("guided report");
-  expect((await run).text).toBe("guided report");
+  expect((await run).text).toBe("[User input / continuation]\nearly guidance\n\n[Assistant message 1]\nguided report");
   await child.shutdown();
+});
+
+test("batched completed text survives context edits and compaction without tool or thinking content", async () => {
+  const f = await setup();
+  const child = await f.factory.create(f.record, join(f.directory, "children"), false);
+  try {
+    const run = child.run(taskRun(child.boundary, "task"));
+    (await f.fake.next()).finish("", "toolUse", [
+      { type: "text", text: "completed commentary" },
+      { type: "thinking", thinking: "private thinking" },
+      { type: "toolCall", id: "inspect-settings", name: "read", arguments: { path: join(f.directory, "settings.json") } },
+    ]);
+    const next = await bounded(f.fake.next());
+    const manager = ((child as any).session as AgentSession).sessionManager;
+    const first = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "assistant")!;
+    manager.appendContextEdit(first.id, null);
+    manager.appendCompaction("summary", manager.getLeafId()!, 1000);
+    expect(JSON.stringify(manager.buildSessionProjection().messages)).not.toContain("completed commentary");
+    next.finish("completed final");
+    expect((await run).text).toBe("[Assistant message 1]\ncompleted commentary\n\n[Assistant message 2]\ncompleted final");
+  } finally { await child.shutdown(); }
+});
+
+for (const route of ["streaming", "continuation"] as const) test(`accepted ${route} guidance removed before the provider cannot produce a successful report`, async () => {
+  const f = await setup();
+  const child = await f.factory.create(f.record, join(f.directory, "children"), false);
+  const session = (child as any).session as AgentSession;
+  const transform = session.agent.transformContext;
+  session.agent.transformContext = async (messages, signal) => (await transform?.(messages, signal) ?? messages)
+    .filter(message => message.role !== "user" || !JSON.stringify(message.content).includes("GUIDANCE TO CONSUME"));
+  try {
+    const logical = taskRun(child.boundary, "task");
+    let run = child.run(logical);
+    const first = await f.fake.next();
+    if (route === "streaming") expect(child.steer("GUIDANCE TO CONSUME")).toBe(true);
+    first.finish("earlier complete answer");
+    if (route === "continuation") {
+      await run;
+      run = child.continueCycle!(logical, [], ["GUIDANCE TO CONSUME"]);
+    }
+    const request = await bounded(f.fake.next());
+    expect(JSON.stringify(request.context)).not.toContain("GUIDANCE TO CONSUME");
+    request.finish("unguided answer");
+    const outcome = await run;
+    expect(outcome.status).toBe("error");
+    expect(outcome.text).toBe("");
+    expect(outcome.diagnostic).toContain("Accepted guidance was not included in a successful assistant response");
+  } finally { await child.shutdown(); }
+});
+
+for (const route of ["streaming", "continuation"] as const) test(`identical ${route} guidance with colliding timestamps cannot consume a removed later occurrence`, async () => {
+  const f = await setup();
+  const child = await f.factory.create(f.record, join(f.directory, "children"), false);
+  const session = (child as any).session as AgentSession;
+  const clock = spyOn(Date, "now").mockReturnValue(1000);
+  try {
+    const transform = session.agent.transformContext;
+    session.agent.transformContext = async (messages, signal) => {
+      let seen = false;
+      return (await transform?.(messages, signal) ?? messages).filter(message => {
+        if (message.role !== "user" || !JSON.stringify(message.content).includes("identical guidance")) return true;
+        if (seen) return false;
+        seen = true;
+        return true;
+      });
+    };
+    const logical = taskRun(child.boundary, "task");
+    let run = child.run(logical);
+    const first = await f.fake.next();
+    if (route === "streaming") expect(child.steer("identical guidance")).toBe(true);
+    first.finish("initial response");
+    if (route === "continuation") {
+      await run;
+      run = child.continueCycle!(logical, [], ["identical guidance"]);
+    }
+    const guided = await bounded(f.fake.next());
+    if (route === "streaming") expect(child.steer("identical guidance")).toBe(true);
+    guided.finish("response to first guidance");
+    if (route === "continuation") {
+      await run;
+      run = child.continueCycle!(logical, [], ["identical guidance"]);
+    }
+    const unguided = await bounded(f.fake.next());
+    expect(unguided.context.messages.filter(message => message.role === "user" && JSON.stringify(message.content).includes("identical guidance"))).toHaveLength(1);
+    const inputs = session.sessionManager.getEntries().flatMap(entry => entry.type === "message" && entry.message.role === "user" &&
+      JSON.stringify(entry.message.content).includes("identical guidance") ? [entry.message] : []);
+    expect(inputs.map(message => message.timestamp)).toEqual([1000, 1000]);
+    unguided.finish("did not see second guidance");
+    const outcome = await run;
+    expect(outcome.status).toBe("error");
+    expect(outcome.text).toBe("");
+    expect(outcome.diagnostic).toContain("Accepted guidance was not included in a successful assistant response");
+  } finally { clock.mockRestore(); await child.shutdown(); }
 });
 
 test("separate runtime mirrors public provider config and executable roster equals scope selection", async () => {
@@ -595,6 +1019,96 @@ function terminatingTool(pi: ExtensionAPI) {
   pi.registerTool({ name: "terminate_fixture", label: "Terminate", description: "End this fixture tool batch", parameters: Type.Object({}),
     execute: async () => ({ content: [{ type: "text", text: "completed terminating tool" }], details: undefined, terminate: true }) });
 }
+
+for (const boundary of ["agent_before_settle", "agent_settled"] as const) test(`guidance during ${boundary} is completed in the same logical run, but committed completion rejects steering`, async () => {
+  const f = await setup();
+  const manager = SessionManager.create(f.directory, join(f.directory, "root"));
+  manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+  const service = new Coordinator(new SubagentStore(f.directory, rootIdentity(manager)), f.factory);
+  service.attach({ manager, idle: () => false, pending: () => false, send: () => {}, error: error => { throw error; } }, f.factory);
+  const ack = await service.invoke("task", { subagent: f.record });
+  const first = await bounded(f.fake.next());
+  const native = (service.runtime(ack.agentId) as any).session as AgentSession;
+  const entered = deferred<void>(), release = deferred<void>();
+  let gated = false;
+  const method = boundary === "agent_before_settle" ? "emitBoundary" : "emit";
+  const emit = native.extensionRunner[method].bind(native.extensionRunner) as (...args: any[]) => Promise<any>;
+  const slow = spyOn(native.extensionRunner, method).mockImplementation(async (...args: any[]) => {
+    // Pause after the actionable boundary handlers but BEFORE its final queue
+    // check, or before settled extension handlers/public subscribers are notified.
+    const result = boundary === "agent_before_settle" ? await emit(...args) : undefined;
+    if (args[0].type === boundary && !gated) { gated = true; entered.resolve(); await release.promise; }
+    return boundary === "agent_before_settle" ? result : emit(...args);
+  });
+  try {
+    first.finish("full earlier response");
+    await bounded(entered.promise);
+    service.steer(ack.agentId, "near-completion guidance");
+    const logical = service.store.state.runs[ack.runId];
+    expect(logical.outcome).toBeUndefined();
+    expect(service.beforeSettle()?.entries ?? []).toHaveLength(0);
+    release.resolve();
+    const next = await bounded(f.fake.next());
+    expect(JSON.stringify(next.context)).toContain("near-completion guidance");
+    expect(logical.outcome).toBeUndefined();
+    expect(service.records[0].currentRun).toBe(ack.runId);
+    next.finish("guided addendum");
+    await tick();
+    expect(logical.outcome?.status).toBe("completed");
+    expect(logical.outcome?.text).toBe("[Assistant message 1]\nfull earlier response\n\n[User input / continuation]\nnear-completion guidance\n\n[Assistant message 2]\nguided addendum");
+    expect(service.beforeSettle()?.entries).toHaveLength(1);
+    expect(() => service.steer(ack.agentId, "too late")).toThrow("is finished");
+    expect(f.fake.calls()).toBe(2);
+  } finally { release.resolve(); slow.mockRestore(); await service.shutdown(); }
+});
+
+test("pre-settlement native continuation cannot let later steering overtake coordinator-queued guidance", async () => {
+  const f = await setup();
+  const manager = SessionManager.create(f.directory, join(f.directory, "root"));
+  manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+  const service = new Coordinator(new SubagentStore(f.directory, rootIdentity(manager)), f.factory);
+  service.attach({ manager, idle: () => false, pending: () => false, send: () => {}, error: error => { throw error; } }, f.factory);
+  const ack = await service.invoke("task", { subagent: f.record });
+  const first = await bounded(f.fake.next());
+  const native = (service.runtime(ack.agentId) as any).session as AgentSession;
+  const emit = native.extensionRunner.emitBoundary.bind(native.extensionRunner);
+  let continued = false;
+  const boundary = spyOn(native.extensionRunner, "emitBoundary").mockImplementation(async (...args) => {
+    const result = await emit(...args);
+    if (args[0].type === "agent_before_settle" && !continued) {
+      continued = true;
+      // Native steering has closed, but this boundary selects another native
+      // turn. A must remain ahead of steering accepted after that turn starts.
+      service.steer(ack.agentId, "GUIDANCE A");
+      return { ...result, entries: [...result.entries, { type: "custom_message" as const, customType: "fixture.continuation",
+        content: "Continue native work", display: false }], continue: true };
+    }
+    return result;
+  });
+  try {
+    first.finish("initial answer");
+    const continuation = await bounded(f.fake.next());
+    expect(JSON.stringify(continuation.context)).not.toContain("GUIDANCE A");
+    service.steer(ack.agentId, "GUIDANCE B");
+    continuation.finish("native continuation answer");
+    const guided = await bounded(f.fake.next());
+    const inputs = guided.context.messages.filter(message => message.role === "user").map(message => JSON.stringify(message.content));
+    const input = inputs.join("\n");
+    expect(input).toContain("GUIDANCE A");
+    expect(input.indexOf("GUIDANCE B")).toBeGreaterThan(input.indexOf("GUIDANCE A"));
+    const logical = service.store.state.runs[ack.runId];
+    expect(logical.outcome).toBeUndefined();
+    expect(service.beforeSettle()?.entries ?? []).toHaveLength(0);
+    guided.finish("response after A then B");
+    await tick();
+    expect(logical.outcome?.status).toBe("completed");
+    const batch = logical.outcome!.text;
+    expect(batch.indexOf("GUIDANCE B")).toBeGreaterThan(batch.indexOf("GUIDANCE A"));
+    expect(batch.indexOf("response after A then B")).toBeGreaterThan(batch.indexOf("GUIDANCE B"));
+    expect(service.beforeSettle()?.entries).toHaveLength(1);
+    expect(f.fake.calls()).toBe(3);
+  } finally { boundary.mockRestore(); await service.shutdown(); }
+});
 
 test("native coordinator waits for every child shutdown before releasing the writer lock after failure", async () => {
   const f = await setup();
@@ -869,14 +1383,12 @@ for (const mode of ["success", "success-reload", "failure", "cancelled"] as cons
       await new Promise(resolve => setTimeout(resolve, 35)); // Later extension handlers can outlive setImmediate.
       expect(f.session.isIdle).toBe(false);
       expect(f.fake.calls()).toBe(4);
-      if (mode === "success-reload") {
-        await f.session.reload();
-        await new Promise(resolve => setTimeout(resolve, 35));
-        expect(f.fake.calls()).toBe(4);
-      }
       delayed.resolve();
     }
     await compact;
+    // Native reload is legal only once the compaction handlers have returned.
+    // Rebind before the deferred idle retry; either binding must wake exactly once.
+    if (mode === "success-reload") await f.session.reload();
     const wake = await bounded(f.fake.next());
     expect(JSON.stringify(wake.context.messages)).toContain(`report during ${mode}`);
     wake.finish("processed");
@@ -1408,7 +1920,7 @@ for (const cold of [false, true]) test(`/subagents selects the second duplicate 
   } finally { await f.cleanup(); }
 });
 
-for (const version of [1, 2, 3, 4]) for (const reason of ["quit", "switch"] as const) test(`v${version} live upgrade requires restart and ${reason} closes the opaque legacy service`, async () => {
+for (const version of [1, 2, 3, 4, 5, 6]) for (const reason of ["quit", "switch"] as const) test(`v${version} live upgrade requires restart and ${reason} closes the opaque legacy service`, async () => {
   const legacyKey = Symbol.for(`local.pi-subagents.services.v${version}`);
   const globals = globalThis as any;
   const previousLegacy = globals[legacyKey];
@@ -1707,11 +2219,20 @@ test("two native children hold one parent run through provisional answers and au
     finalReceiving.finish(finalText);
     const root = await bounded(f.fake.next());
     expect(secondRun.processedBy?.runId).toBe(f.owner.runId);
-    expect(ownerRun.outcome).toMatchObject({ status: "completed", text: finalText });
+    expect(ownerRun.outcome?.status).toBe("completed");
     expect(ownerRun.phase).toBe("terminal");
-    expect(JSON.stringify(root.context)).toContain(finalText.replaceAll("\n", "\\n"));
-    for (const privateText of ["PROVISIONAL PARENT - DO NOT PUBLISH", "SECOND PRIVATE PROVISIONAL PARENT", "THIRD PRIVATE PROVISIONAL PARENT", "CANONICAL FIRST-CHILD ANSWER", "FIRST CHILD FULL REPORT", "SECOND CHILD FULL REPORT"]) {
-      expect(JSON.stringify(root.context)).not.toContain(privateText);
+    const batch = ownerRun.outcome!.text;
+    const responses = ["PROVISIONAL PARENT - DO NOT PUBLISH", "SECOND PRIVATE PROVISIONAL PARENT",
+      "CANONICAL FIRST-CHILD ANSWER - STILL WAITING FOR SECOND", "THIRD PRIVATE PROVISIONAL PARENT", finalText];
+    let previous = -1;
+    for (const text of responses) {
+      expect(batch.split(text)).toHaveLength(2); // One copy across all continuation cycles.
+      expect(batch.indexOf(text)).toBeGreaterThan(previous);
+      previous = batch.indexOf(text);
+    }
+    expect(JSON.stringify(root.context)).toContain(batch.replaceAll("\n", "\\n"));
+    for (const childText of ["FIRST CHILD FULL REPORT", "SECOND CHILD FULL REPORT"]) {
+      expect(JSON.stringify(root.context)).not.toContain(childText); // No nested report/tool flood.
     }
     root.finish("root processed the single final parent report");
     await bounded(f.session.waitForIdle());
@@ -1888,7 +2409,7 @@ test("three native levels wait without polling, survive main yield/reload, and r
     const rootWake = await bounded(f.fake.next());
     expect(JSON.stringify(rootWake.context)).toContain("PARENT FINAL SYNTHESIS");
     expect(JSON.stringify(rootWake.context)).not.toContain("LEAF SYNTHESIS");
-    expect(JSON.stringify(rootWake.context)).not.toContain("PROVISIONAL PARENT");
+    expect(JSON.stringify(rootWake.context)).toContain("PROVISIONAL PARENT"); // Withheld until this final batch.
     rootWake.finish("main processed");
     await bounded(f.session.waitForIdle());
     await tick();
@@ -1962,7 +2483,7 @@ test("inherited late provider divergence reports a child error without consuming
   } finally { await f.cleanup(); }
 }, 10000);
 
-test("waiting steering wakes the same logical run, rejects resume and does not publish provisional prose", async () => {
+test("waiting steering wakes the same logical run, rejects resume and withholds the whole batch until completion", async () => {
   const f = await waitingTree();
   try {
     await expect(f.service.invoke("wrong", { resume: f.owner.agentId })).rejects.toThrow("steer_subagent");
@@ -1979,7 +2500,9 @@ test("waiting steering wakes the same logical run, rejects resume and does not p
     f.request.finish("leaf report");
     (await bounded(f.fake.next())).finish("final after guidance and report");
     const root = await bounded(f.fake.next());
-    expect(JSON.stringify(root.context)).not.toContain("STILL PROVISIONAL");
+    const batch = f.service.store.state.runs[f.owner.runId].outcome!.text;
+    expect(batch).toBe("[Assistant message 1]\nPROVISIONAL PARENT - DO NOT PUBLISH\n\n[User input / continuation]\nWAITING GUIDANCE\n\n[Assistant message 2]\nSTILL PROVISIONAL\n\n[Assistant message 3]\nfinal after guidance and report");
+    expect(JSON.stringify(root.context)).toContain(batch.replaceAll("\n", "\\n"));
     root.finish("done");
     await bounded(f.session.waitForIdle());
   } finally { await f.cleanup(); }
@@ -2023,7 +2546,7 @@ for (const failure of ["error", "aborted"] as const) for (const cold of [false, 
     (await bounded(f.fake.next())).finish("main received final");
     await bounded(f.session.waitForIdle());
     expect(leafRun.processedBy?.runId).toBe(resumed.runId);
-    expect(old.outcome?.text).toBe("PARENT FAILURE");
+    expect(old.outcome?.text).toBe("");
   } finally { await f.cleanup(); }
 }, 10000);
 
@@ -2245,7 +2768,7 @@ test("actual cold registry recovery preserves deep histories and interrupted bac
     leafRequest.finish("COLD LEAF COMPLETE");
     (await bounded(f.fake.next())).finish("COLD PARENT COMPLETE");
     await tick();
-    expect(recovered.store.state.runs[resumed.runId].outcome?.text).toBe("COLD PARENT COMPLETE");
+    expect(recovered.store.state.runs[resumed.runId].outcome?.text).toBe("[Assistant message 1]\nwaiting again\n\n[Assistant message 2]\nCOLD PARENT COMPLETE");
     expect(Object.values(recovered.store.state.runs).filter(run => run.agentId === f.leaf.id)).toHaveLength(2);
     await recovered.shutdown();
   } finally { if (!closed) await f.cleanup(); }

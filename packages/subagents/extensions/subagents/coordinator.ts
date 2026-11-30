@@ -21,6 +21,7 @@ interface LiveChild {
   unsubscribeSource?: () => void;
   guidance: string[];
   stopping: boolean;
+  finalizing?: boolean;
 }
 export type NewSubagent = Omit<SubagentRecord, "id" | "parentId" | "sessionId" | "sessionFile" | "generation" | "currentRun">;
 export class Coordinator {
@@ -168,6 +169,7 @@ export class Coordinator {
       postCommit: () => { if (this.fault) throw this.fault; mailbox.postCommit(); },
       prepare: messages => this.prepareReports(this.actor(record.id), messages),
       processed: (ids, entry) => this.processed(this.actor(record.id), ids, entry),
+      pendingChanged: () => this.drive(record.id),
     };
   }
   private prepareReports(actor: Actor, input: AgentMessage[]): ReturnType<ChildHooks["prepare"]> {
@@ -241,7 +243,7 @@ export class Coordinator {
     if (!live) { live = { stopping: false, guidance: [] }; this.live.set(subagent.id, live); }
     try {
       this.cold.delete(subagent.id);
-      if (!live.runtime || live.configurationKey !== factory.configurationKey) {
+      if (!live.runtime || live.runtime.reusable === false || live.configurationKey !== factory.configurationKey) {
         live.unsubscribeSource?.(); live.unsubscribeSource = undefined;
         const stale = live.runtime;
         live.runtime = undefined;
@@ -276,9 +278,9 @@ export class Coordinator {
       model: subagent.model, requestedThinking: subagent.requestedThinking, effectiveThinking: subagent.effectiveThinking };
   }
   private startCycle(subagent: SubagentRecord, run: RunRecord, live: LiveChild, initial = false): void {
-    if (live.running || live.preparing || live.stopping || this.stopping || this.fault || run.outcome) return;
+    if (live.running || live.preparing || live.finalizing || live.stopping || this.stopping || this.fault || run.outcome) return;
     const runtime = live.runtime!;
-    const entries = this.mailbox(subagent.id).drafts();
+    const entries = [...this.mailbox(subagent.id).drafts(), ...runtime.pending?.drafts() ?? []];
     const guidance = live.guidance.splice(0);
     run.phase = "running";
     this.save();
@@ -294,14 +296,19 @@ export class Coordinator {
       } catch (error) { outcome = { status: "error", text: "", diagnostic: String(error) }; }
       if (this.fault) return;
       this.mailbox(subagent.id).postCommit();
+      try { runtime.pending?.postCommit(); }
+      catch (error) { runtime.pending?.fail(String(error)); outcome = { status: "error", text: "", diagnostic: String(error) }; }
+      if (runtime.pending?.diagnostic) outcome = { status: "error", text: "", diagnostic: runtime.pending.diagnostic };
       if (live.stopping || this.stopping) outcome = { status: "interrupted", text: "", diagnostic: "Main session shut down." };
-      if (outcome.status === "completed" && obligations(this.store.state, run.id).some(child => child.delivered)) {
-        outcome = { status: "error", text: "", diagnostic: "A received child report was not included in a successful assistant response; explicit resume is required." };
+      if (outcome.status === "completed" && (obligations(this.store.state, run.id).some(child => child.delivered) || runtime.pending?.unprocessed)) {
+        outcome = { status: "error", text: "", diagnostic: "A received child report or pending-work completion was not included in a successful assistant response; explicit resume is required." };
       }
-      if (outcome.status === "completed" && (obligations(this.store.state, run.id).length || live.guidance.length)) {
+      // Reserve finalization synchronously with the success decision. Steering
+      // either joins this run first, or observes the closed reservation and rejects.
+      if (outcome.status === "completed" && (obligations(this.store.state, run.id).length || runtime.pending?.pending || live.guidance.length)) {
         run.phase = "waiting";
         this.save();
-      } else this.finish(subagent, run, outcome, runtime);
+      } else await this.finalize(subagent, run, outcome, live, runtime);
     }).catch(error => { try { this.fail(new Error(`Subagent persistence failed; reopen the main session for recovery: ${String(error)}`)); } catch { /* owned detached work */ } })
       .finally(() => {
         if (live.running === running) live.running = undefined;
@@ -313,14 +320,37 @@ export class Coordinator {
     const subagent = this.store.state.subagents[id];
     const run = subagent?.currentRun ? this.store.state.runs[subagent.currentRun] : undefined;
     const live = this.live.get(id);
-    if (!run || run.phase !== "waiting" || !live?.runtime || live.running || live.preparing || live.stopping || this.stopping || this.fault) return;
-    const ready = obligations(this.store.state, run.id).some(child => child.outcome);
+    if (!run || run.phase !== "waiting" || !live?.runtime || live.running || live.preparing || live.finalizing || live.stopping || this.stopping || this.fault) return;
+    const ready = obligations(this.store.state, run.id).some(child => child.outcome) || live.runtime.pending?.ready || live.runtime.pending?.diagnostic;
     if (ready || live.guidance.length) this.startCycle(subagent, run, live);
+  }
+  private async finalize(subagent: SubagentRecord, run: RunRecord, outcome: Outcome, live: LiveChild, runtime: ChildRuntime): Promise<void> {
+    live.finalizing = true;
+    try {
+      if (outcome.status !== "completed" && !live.stopping && !this.stopping) {
+        try { runtime.abort?.(); }
+        catch (error) { outcome = { ...outcome, diagnostic: [outcome.diagnostic, String(error)].filter(Boolean).join("\n") }; }
+      }
+      const diagnostic = await runtime.pending?.finalize(outcome.status);
+      if (runtime.pending?.diagnostic) outcome = { status: "error", text: "", diagnostic: runtime.pending.diagnostic };
+      if (diagnostic) outcome = { status: "error", text: "", diagnostic: [outcome.diagnostic, `Owned resource cleanup failed: ${diagnostic}`].filter(Boolean).join("\n") };
+      if (live.stopping || this.stopping) outcome = { status: "interrupted", text: "", diagnostic: outcome.diagnostic ?? "Main session shut down." };
+      if (outcome.status !== "completed" && !live.stopping && !this.stopping) {
+        // Native abort permanently disposes the runtime. Warm resume must open
+        // its native history in a fresh runtime, never reuse this endpoint/binding.
+        try { await runtime.shutdown(); }
+        catch (error) { outcome = { ...outcome, diagnostic: [outcome.diagnostic, String(error)].filter(Boolean).join("\n") }; }
+        live.unsubscribeSource?.(); live.unsubscribeSource = undefined;
+        this.mailbox(subagent.id).detach();
+        if (live.runtime === runtime) live.runtime = undefined;
+      }
+      this.finish(subagent, run, outcome, runtime);
+    } finally { live.finalizing = false; }
   }
   private finish(subagent: SubagentRecord, run: RunRecord, outcome: Outcome, runtime?: ChildRuntime): void {
     if (run.outcome) return;
     const outstanding = obligations(this.store.state, run.id);
-    if (outcome.status === "completed" && outstanding.length) throw new Error("Cannot publish a provisional subagent report");
+    if (outcome.status === "completed" && (outstanding.length || runtime?.pending?.pending)) throw new Error("Cannot publish a provisional subagent report");
     if (outstanding.length) outcome = { ...outcome, diagnostic: [outcome.diagnostic,
       `Outstanding direct child runs (not cancelled): ${outstanding.map(child => `${child.agentId}/${child.id}`).join(", ")}`].filter(Boolean).join("\n") };
     runtime?.marker(run.id, outcome);
@@ -337,9 +367,12 @@ export class Coordinator {
     const subagent = this.owned(id, actor);
     if (!subagent.currentRun) throw new Error(`Subagent ${subagentLabel(subagent)} is finished; its report is delivered automatically. Use resume_subagent only for new or follow-up work, not to retrieve the previous report.`);
     const live = this.live.get(id);
-    if (!live?.runtime || live.stopping) throw new Error(`Subagent ${subagentLabel(subagent)} is initializing or shutting down; steering was not queued.`);
+    if (!live?.runtime || live.stopping || live.finalizing) throw new Error(`Subagent ${subagentLabel(subagent)} is initializing or shutting down; steering was not queued.`);
     const run = this.store.state.runs[subagent.currentRun];
-    if (run.phase === "running" && live.runtime.steer(message) !== false) return;
+    // A native boundary may continue and reopen its queue while older guidance
+    // still waits here. Keep later input behind that backlog rather than letting
+    // it overtake the next coordinator-owned continuation.
+    if (!live.guidance.length && run.phase === "running" && live.runtime.steer(message) !== false) return;
     live.guidance.push(message);
     this.drive(id);
   }
@@ -347,7 +380,7 @@ export class Coordinator {
     if (this.stopping) return;
     const cleanups: Promise<void>[] = [];
     for (const [id, live] of this.live) {
-      if (live.preparing || live.running || this.store.state.subagents[id].currentRun || !live.runtime?.idle) continue;
+      if (live.preparing || live.running || live.finalizing || this.store.state.subagents[id].currentRun || !live.runtime?.idle) continue;
       live.unsubscribeSource?.();
       this.live.delete(id);
       this.cold.delete(id);
@@ -402,8 +435,8 @@ export class Coordinator {
   }
 }
 
-const PROCESS_KEY = Symbol.for("local.pi-subagents.services.v5");
-const LEGACY_PROCESS_KEYS = [1, 2, 3, 4].map(version => Symbol.for(`local.pi-subagents.services.v${version}`));
+const PROCESS_KEY = Symbol.for("local.pi-subagents.services.v7");
+const LEGACY_PROCESS_KEYS = [1, 2, 3, 4, 5, 6].map(version => Symbol.for(`local.pi-subagents.services.v${version}`));
 type ProcessRegistry = Map<string, Coordinator>;
 type LegacyServices = Map<string, { shutdown(): Promise<void> }>;
 function legacyServices(): LegacyServices[] {

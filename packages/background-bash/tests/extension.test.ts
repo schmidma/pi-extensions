@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { createBashToolDefinition, discoverAndLoadExtensions, initTheme, ToolExecutionComponent, type Theme } from "@earendil-works/pi-coding-agent";
+import { createEventBus, createBashToolDefinition, discoverAndLoadExtensions, initTheme, ToolExecutionComponent, type Theme } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 let theme: Theme;
@@ -38,6 +38,7 @@ function harness(shared?: any) {
     sessionManager: { getSessionId: () => id, getSessionFile: () => `${directory}/session.jsonl`, getBranch: () => branch },
     ui: { notify() {} } } as any;
   const pi = {
+    events: createEventBus(),
     on: (name: string, handler: Function) => handlers.set(name, handler),
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerMessageRenderer: (name: string, renderer: Function) => renderers.set(name, renderer),
