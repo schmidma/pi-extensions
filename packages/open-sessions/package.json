@@ -1,0 +1,17 @@
+{
+  "name": "@local/pi-open-sessions",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": { "open-sessions": "./bin/open-sessions.mjs" },
+  "files": ["extensions/", "lib/", "bin/"],
+  "engines": { "node": ">=22.13.0" },
+  "pi": {
+    "extensions": ["./extensions/open-sessions/index.ts"],
+    "skills": [],
+    "prompts": [],
+    "themes": []
+  },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
+}

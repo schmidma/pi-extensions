@@ -7,6 +7,7 @@ Independent local packages for Pi.
 | [completion-keys](packages/completion-keys/README.md) | Completion shortcuts |
 | [copy-code](packages/copy-code/README.md) | Copy code blocks from assistant responses |
 | [later](packages/later/README.md) | Private saved items |
+| [open-sessions](packages/open-sessions/README.md) | Track open Pi sessions and restore them in Kitty |
 | [openai](packages/openai/README.md) | Fast mode and usage limits |
 | [prompt-rewrite](packages/prompt-rewrite/README.md) | Rewrite editor drafts |
 | [session-naming](packages/session-naming/README.md) | Automatic session titles |
@@ -26,6 +27,7 @@ and data paths below default to `~/.pi/agent`; if `PI_CODING_AGENT_DIR` is set,
 use that directory instead in all package guides.
 
 Tests require Node with TypeScript and `node:sqlite` support, plus Bun.
+On Linux, open-sessions tests also require util-linux `flock` on `PATH`.
 Copy-code, subagent, and tool-replay tests also require Pi installed on `PATH`:
 
 ```sh
