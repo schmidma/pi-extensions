@@ -3,8 +3,9 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { initTheme, SessionManager, AgentSession, ExtensionRunner, SettingsManager, createExtensionRuntime, discoverAndLoadExtensions, type Theme, type KeybindingsManager, type ExtensionAPI, type TurnEndEvent, type TurnEndEventResult } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeys, TUI_KEYBINDINGS, Text, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { TranscriptInspector } from "../extensions/subagents/inspector.ts";
-import { CurrentSessionSource, type TranscriptSnapshot, type TranscriptSource, type TranscriptUpdate } from "../extensions/subagents/source.ts";
+import { ColdSessionSource, CurrentSessionSource, type TranscriptSnapshot, type TranscriptSource, type TranscriptUpdate } from "../extensions/subagents/source.ts";
 import { builtInRenderers, safeTextLines } from "../extensions/subagents/native.ts";
+import { NOTICE_TYPE } from "../extensions/subagents/state.ts";
 import preview from "../extensions/subagents/index.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -491,6 +492,25 @@ test("custom renderer precedence, native generic fallback and image safety befor
   expect(imageView.text()).toContain("Image omitted");
   expect(imageView.text()).not.toContain("\x1b_G");
   imageView.view.dispose();
+});
+
+test("cold transcript hydration renders a historical notification without a registered renderer or details", () => {
+  const sessionManager = SessionManager.inMemory("/tmp");
+  sessionManager.appendCustomMessageEntry(NOTICE_TYPE, [{ type: "text", text: [
+    "Notification from subagent Historical sender (not a final report)",
+    "agent_id: stored-sender-id", "run_id: stored-run-id", "notice_id: stored-notice-id", "",
+    "Decision needed", "", "Read this on expansion",
+  ].join("\r\n") }], true);
+  const { view, text } = inspect(new ColdSessionSource("/tmp", sessionManager.getEntries(), undefined));
+  try {
+    expect(text()).toContain("Historical sender");
+    expect(text()).toContain("Decision needed");
+    expect(text()).not.toContain("stored-notice-id");
+    expect(text()).not.toContain("Read this on expansion");
+    view.handleInput("\x0f");
+    expect(text()).toContain("notice_id: stored-notice-id");
+    expect(text()).toContain("Read this on expansion");
+  } finally { view.dispose(); }
 });
 
 test("native rows rebuild on theme invalidation", () => {

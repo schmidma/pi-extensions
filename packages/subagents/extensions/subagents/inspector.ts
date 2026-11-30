@@ -4,9 +4,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { builtInRenderers, nativeMessage, nativeTool, safeTextLines } from "./native.ts";
-import { delegationRenderers, reportRenderer, type RecordLookup, type RunLookup } from "./cards.ts";
+import { delegationRenderers, noticeRenderer, reportRenderer, type RecordLookup, type RunLookup } from "./cards.ts";
 import { formatContextUsage, readContextUsage } from "./context-usage.ts";
-import { REPORT_TYPE } from "./state.ts";
+import { NOTICE_TYPE, REPORT_TYPE } from "./state.ts";
 import type { TranscriptMessage, TranscriptSnapshot, TranscriptSource, TranscriptTool, TranscriptUpdate } from "./source.ts";
 
 /** Read-only native rows plus an explicitly clipped text-only viewport. */
@@ -66,7 +66,8 @@ export class TranscriptInspector implements Component {
       component.updateContent(message, value.streaming ?? false);
     } else {
       const renderer = message.role === "custom" ? this.source.resolveMessageRenderer?.(message.customType)
-        ?? (message.customType === REPORT_TYPE ? reportRenderer(this.lookup, this.lookupRun) : undefined) : undefined;
+        ?? (message.customType === REPORT_TYPE ? reportRenderer(this.lookup, this.lookupRun)
+          : message.customType === NOTICE_TYPE ? noticeRenderer : undefined) : undefined;
       component = nativeMessage(message, this.ui, this.hideThinking, renderer);
       if (component) {
         if (component instanceof AssistantMessageComponent && message.role === "assistant") {

@@ -5,7 +5,7 @@ import type { Actor, Coordinator } from "./coordinator.ts";
 import { delegationContext, exactModel, replaceRoster, THINKING, type EligibleModel, type RoleDiscovery } from "./configuration.ts";
 import { readChildEntries } from "./store.ts";
 import { subagentLabel, validateName, type SubagentRecord } from "./state.ts";
-import { delegationRenderers, registerReportRenderer, type RunLookup } from "./cards.ts";
+import { delegationRenderers, registerMessageRenderers, type RunLookup } from "./cards.ts";
 
 export interface BridgeAccess {
   /** Capture/check before any await. This identity is local to this tool call. */
@@ -34,7 +34,7 @@ export function registerBridge(pi: ExtensionAPI, access: BridgeAccess): void {
   let presentationService: Coordinator | undefined;
   const lookup = (id: string) => access.lookup?.(id) ?? presentationService?.records.find(record => record.id === id);
   const lookupRun: RunLookup = id => access.lookupRun?.(id) ?? presentationService?.store.state.runs[id];
-  registerReportRenderer(pi, lookup, lookupRun);
+  registerMessageRenderers(pi, lookup, lookupRun);
   pi.registerTool({ name: "spawn_subagent", label: "Spawn subagent", exposure: "model-only",
     ...delegationRenderers("spawn_subagent", lookup),
     description: "Start a named direct subagent asynchronously. Name is a short task/topic, not a role or ID; names may repeat. Starts a fresh conversation without the parent's conversation history. Give a self-contained task, including relevant decisions and constraints not available in referenced files. Include the objective, relevant findings or ruled-out approaches, scope, and expected output; keep the brief proportional to the task. State whether the task is read-only or may modify files. Choose an exact advertised provider/model and explicit thinking independently of the optional role. Role supplies user-authored instructions, not model or tool policy; omit it for native Pi instructions. Returns an acknowledgment, not the completed report.",

@@ -1,6 +1,6 @@
 import { getMarkdownTheme, type ExtensionAPI, type MessageRenderer, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { REPORT_TYPE, type RunRecord, type SubagentRecord } from "./state.ts";
+import { Box, Container, Markdown, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { NOTICE_TYPE, REPORT_TYPE, type RunRecord, type SubagentRecord } from "./state.ts";
 import { compactLine, metadataText, objectFields, panelBackground, proseText, runElapsed, shortId, statusColor, statusMark, stringField } from "./presentation.ts";
 import type { DisplayStatus } from "./tree.ts";
 
@@ -160,6 +160,33 @@ export function reportRenderer(lookup: RecordLookup = noLookup, lookupRun: RunLo
   };
 }
 
-export function registerReportRenderer(pi: ExtensionAPI, lookup: RecordLookup, lookupRun: RunLookup = noRunLookup): void {
+export const noticeRenderer: MessageRenderer = (message, { expanded }, theme) => {
+  const original = contentText(message.content);
+  // Match only the fixed delivery envelope at the start, through its first blank
+  // line. ID-like lines anywhere in the message body are part of the message.
+  const header = /^Notification from subagent ([^\r\n]+) \(not a final report\)\r?\nagent_id: (\S+)\r?\nrun_id: (\S+)\r?\nnotice_id: (\S+)\r?\n\r?\n/.exec(original);
+  const body = proseText(header ? original.slice(header[0].length) : original) || "[No notification text]";
+  const card = cardBox(theme);
+  card.addChild(compactLine(() => theme.fg("customMessageLabel", theme.bold("Notification"))
+    + (header ? theme.fg("customMessageText", ` · ${metadataText(header[1])}`) : "")));
+  if (!expanded) {
+    const [first, next] = body.trim().split("\n", 2);
+    const preview = metadataText(first).trim() + (next === undefined ? "" : "…");
+    card.addChild(compactLine(() => theme.fg("customMessageText", preview)));
+  } else if (header) {
+    const [, , agentId, runId, noticeId] = header;
+    card.addChild(new Markdown(body, 0, 0, getMarkdownTheme(), { color: text => theme.fg("customMessageText", text) }));
+    card.addChild(new Spacer(1));
+    card.addChild(new Text(theme.fg("dim", `agent_id: ${metadataText(agentId)}\nrun_id: ${metadataText(runId)}\nnotice_id: ${metadataText(noticeId)}`), 0, 0));
+  } else {
+    // An unknown historical shape is not an envelope: keep all of its text visible.
+    card.addChild(new Text(theme.fg("customMessageText", body), 0, 0));
+  }
+  return { render: width => width <= 0 ? [] : card.render(Math.max(3, width)).map(line => truncateToWidth(line, width)),
+    invalidate: () => card.invalidate() };
+};
+
+export function registerMessageRenderers(pi: ExtensionAPI, lookup: RecordLookup, lookupRun: RunLookup = noRunLookup): void {
   pi.registerMessageRenderer(REPORT_TYPE, reportRenderer(lookup, lookupRun));
+  pi.registerMessageRenderer(NOTICE_TYPE, noticeRenderer);
 }

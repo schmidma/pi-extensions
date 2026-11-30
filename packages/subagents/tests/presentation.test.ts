@@ -1,12 +1,13 @@
 import { beforeAll, expect, spyOn, test } from "bun:test";
-import { CustomMessageComponent, initTheme, ToolExecutionComponent, type ExtensionContext, Theme, type ToolRenderContext } from "@earendil-works/pi-coding-agent";
+import { CustomMessageComponent, initTheme, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageRenderer, Theme, type ToolRenderContext } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, Loader, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import { delegationRenderers, reportRenderer, type RunLookup } from "../extensions/subagents/cards.ts";
+import { delegationRenderers, noticeRenderer, reportRenderer, type RunLookup } from "../extensions/subagents/cards.ts";
+import { deliveryDraft } from "../extensions/subagents/delivery.ts";
 import { OverviewAttachment, SubagentOverview } from "../extensions/subagents/overview.ts";
 import { relevantTree } from "../extensions/subagents/relevance.ts";
 import { TranscriptInspector } from "../extensions/subagents/inspector.ts";
 import { registerBridge } from "../extensions/subagents/bridge.ts";
-import { REPORT_TYPE, reportText, type OutcomeStatus, type RunRecord, type SubagentRecord, type SubagentState } from "../extensions/subagents/state.ts";
+import { NOTICE_TYPE, REPORT_TYPE, reportText, type OutcomeStatus, type RunRecord, type SubagentRecord, type SubagentState } from "../extensions/subagents/state.ts";
 import type { TreeSource } from "../extensions/subagents/tree.ts";
 import { messageRenderOptions } from "./render-options.ts";
 
@@ -310,6 +311,58 @@ test("native custom report component propagates initial expansion and toggles, p
   expect(strip(empty.render(120).join("\n"))).toContain("No final assistant text");
 });
 
+test("parent chat renders a registered notification with one preview line, then full Markdown and routing on native expansion", () => {
+  const owner = record("s-notice-sender", "root", "Review 界 authentication"), snapshot = state(owner);
+  const run = add(snapshot, owner.id, 1);
+  const noticeId = "notice-full-id";
+  const preview = "Need a decision before continuing with the authentication review";
+  const body = `${preview}\n\n**Full detail** requires confirmation.\n\nagent_id: body-owned-id\n\n` +
+    "```text\nretain escaped text\n```\n\nLast paragraph\x1b]52;clipboard\x07\x1b[2J";
+  const draft = deliveryDraft({ state: snapshot } as Parameters<typeof deliveryDraft>[0], {
+    id: noticeId, parentId: owner.parentId, receiverRunId: null, agentId: owner.id, senderRunId: run.id,
+    toolCallId: "notify", message: body, delivered: false,
+  });
+  const message = { role: "custom" as const, customType: draft.customType, content: draft.content,
+    display: draft.display, details: draft.details, timestamp: 1 };
+  const original = JSON.stringify(message);
+  const renderers = new Map<string, MessageRenderer>();
+  registerBridge({ registerTool() {}, registerMessageRenderer: (type, renderer) => renderers.set(type, renderer) } as ExtensionAPI, {
+    actor: () => undefined, roles: () => { throw new Error("No roles during rendering"); },
+    resolve: async () => { throw new Error("No runtime during rendering"); },
+  });
+  expect(renderers.has(NOTICE_TYPE)).toBe(true);
+  const component = new CustomMessageComponent(message, renderers.get(NOTICE_TYPE));
+  const lines = component.render(120).map(line => strip(line).trim()).filter(Boolean);
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).toContain("Notification"); expect(lines[0]).toContain(owner.name);
+  expect(lines[1]).toContain(preview);
+  const collapsed = lines.join("\n");
+  for (const hidden of [owner.id, run.id, noticeId, "not a final report", "Full detail"]) expect(collapsed).not.toContain(hidden);
+  const narrow = component.render(24);
+  expect(narrow.every(line => visibleWidth(line) <= 24)).toBe(true);
+  const visible = narrow.map(line => strip(line).trim()).filter(Boolean);
+  expect(visible).toHaveLength(2);
+  expect(visible[1]).toMatch(/^Need a decision.*(?:…|\.{3})$/);
+  component.setExpanded(true);
+  const raw = component.render(120).join("\n"), expanded = strip(raw);
+  for (const text of [preview, "Full detail requires confirmation.", "retain escaped text", "Last paragraph", "agent_id: body-owned-id",
+    `agent_id: ${owner.id}`, `run_id: ${run.id}`, `notice_id: ${noticeId}`]) expect(expanded).toContain(text);
+  expect(expanded).not.toContain("not a final report");
+  expect(raw).not.toMatch(/\x1b\]52;|\x07|\x1b\[2J/);
+  for (const width of [1, 2, 24]) expect(component.render(width).every(line => visibleWidth(line) <= width)).toBe(true);
+  component.setExpanded(false);
+  expect(strip(component.render(120).join("\n"))).not.toContain("Last paragraph");
+  expect(JSON.stringify(message)).toBe(original);
+});
+
+test("unrecognized notification envelopes preserve all historical text in the expanded view", () => {
+  const content = "Notification from subagent Archive (not a final report)\nagent_id: unexpected\nextra historical text\n\n" +
+    "run_id: belongs to the body\nnotice_id: also body text\n\nLast historical paragraph";
+  const message = { role: "custom" as const, customType: NOTICE_TYPE, content, details: ["malformed"], display: true, timestamp: 1 };
+  const rendered = noticeRenderer(message, messageRenderOptions(true), theme)!.render(120).join("\n");
+  for (const line of content.split("\n").filter(Boolean)) expect(rendered).toContain(line);
+});
+
 test("historical reports and malformed details never throw or hide full persisted content when expanded", () => {
   const saved = record("s-historical", "root", "Saved name");
   const renderer = reportRenderer(id => id === saved.id ? saved : undefined);
@@ -486,7 +539,9 @@ test("bridge renderer stays lazy and read-only; optional run lookup and captured
     let renderer: ReturnType<typeof reportRenderer> | undefined, activations = 0;
     const tools = new Map<string, any>();
     const service = { store: { state: snapshot }, owned: () => owner, steer() {}, get records() { throw new Error("No registry clone during named report draw"); } };
-    registerBridge({ registerTool: (tool: any) => tools.set(tool.name, tool), registerMessageRenderer: (_type: string, value: any) => renderer = value } as any,
+    registerBridge({ registerTool: (tool: any) => tools.set(tool.name, tool), registerMessageRenderer: (type: string, value: any) => {
+      if (type === REPORT_TYPE) renderer = value;
+    } } as any,
       { actor: () => undefined, roles: () => { throw new Error("No roles during rendering"); },
         resolve: async () => { activations++; return { service, models: [] } as any; },
         ...(explicit ? { lookupRun: (id: string) => snapshot.runs[id] } : {}) });
