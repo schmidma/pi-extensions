@@ -24,7 +24,7 @@ const record = (id: string, parentId = "root", name = "Review 界 authentication
   id, parentId, name, model: "fixture/model", requestedThinking: "high", effectiveThinking: "low", generation: 1,
   cwd: "/tmp", projectTrusted: false, sessionFile: "", sessionId: "",
 });
-const state = (...records: SubagentRecord[]): SubagentState => ({ version: 3, rootKey: "root", subagents: Object.fromEntries(records.map(value => [value.id, value])), runs: {} });
+const state = (...records: SubagentRecord[]): SubagentState => ({ version: 4, notices: [], rootKey: "root", subagents: Object.fromEntries(records.map(value => [value.id, value])), runs: {} });
 function add(snapshot: SubagentState, id: string, start: number, end?: number, status: OutcomeStatus = "completed"): RunRecord {
   const owner = snapshot.subagents[id];
   const run: RunRecord = { id: `run-${id}-${Object.keys(snapshot.runs).length}`, agentId: id, parentId: owner.parentId, parentRunId: null,

@@ -51,7 +51,7 @@ function fixture(fullscreen = false, keys = makeKeys()) {
       if (next) { widgets.push(next); expect(options).toEqual({ placement: "aboveEditor" }); }
       widget = next?.(tui, theme); if (widget) tui.addChild(widget);
     } } } as unknown as ExtensionContext;
-  const snapshot: SubagentState = { version: 3, rootKey: "root", subagents: {
+  const snapshot: SubagentState = { version: 4, notices: [], rootKey: "root", subagents: {
     a: { id: "a", parentId: "root", name: "Inspect", model: "fixture/model", requestedThinking: "low", effectiveThinking: "low",
       generation: 1, currentRun: "r", cwd: "/tmp", projectTrusted: false, sessionFile: "", sessionId: "" },
   }, runs: { r: { id: "r", agentId: "a", parentId: "root", parentRunId: null, receiverRunId: null, phase: "waiting", generation: 1,

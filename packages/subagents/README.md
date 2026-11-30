@@ -13,7 +13,7 @@ This extension requires the public SDK and lifecycle APIs present in Pi 1.0.3.
 
 ## Delegate and continue
 
-The main agent and every subagent get the same three delegation tools:
+The main agent and every subagent can delegate with three tools:
 
 - `spawn_subagent({name, prompt, model, thinking, role?})` starts a subagent.
   Give it a short task/topic name (1-80 characters, one line, no controls), an
@@ -29,27 +29,34 @@ The main agent and every subagent get the same three delegation tools:
 Each agent can control only its own direct children, not siblings, ancestors, or
 more distant descendants. Names may repeat; use IDs, not names, to address subagents.
 
+Only a subagent can call `notify_parent({message})`. Use it when the parent
+needs to know something before the final report, not for routine progress. For
+example, a child can flag a failing prerequisite while its longer checks run.
+The acknowledgement means the notice is durably queued, not that the parent has
+read it. It neither ends the run nor holds it open for a reply. The parent can
+steer the child while its run is open, or resume it if the run has finished.
+
 There is no polling or synchronous mode. The complete final assistant text,
 with its outcome, arrives automatically in the immediate parent's conversation.
-A busy parent receives ready reports at the next successful native turn boundary,
+A busy parent receives notices and ready reports at the next successful native turn boundary,
 after its current response and tool calls, without waiting for the whole run to
 finish or interrupting ongoing work. Idle or waiting parents wake automatically.
-Main-session reports follow normal Pi compaction and may be summarized before
-the next model request; the original reports remain in the saved sessions.
+Main-session notices and reports follow normal Pi compaction and may be
+summarized before the next model request; the originals remain in the saved session.
 A question or blocker is a final prose report; answer it by resuming that
 subagent. An empty response is reported explicitly and never reuses old text.
 
 A subagent may delegate in turn. If it ends a response while children are still
 working, that answer remains provisional: the subagent waits without making
-model requests. Child reports or steering wake the same logical run. Success is
-reported upstream only after every direct child run has ended and its full report
-has been included in a successful subsequent assistant response. Merely saving a
-report in the parent's transcript does not satisfy this requirement.
+model requests. A notice, report, or steering message wakes the same logical run.
+A subagent can finish successfully only after every direct child run has ended
+and it has received the full text of each notice and report as model input and
+produced a successful response. A transcript entry alone is not enough.
 
 A failed or aborted parent does not cancel its descendants or restart itself.
 Its failure identifies outstanding child runs. Their results remain addressed to
 that parent, never directly to the main agent. Explicitly resume the parent to
-adopt its unfinished children and unprocessed reports.
+adopt its unfinished children and unprocessed notices and reports.
 
 Roles are optional, user-authored instruction templates from
 `<agent-dir>/agents/*.md` and, only when the parent trusts the project,

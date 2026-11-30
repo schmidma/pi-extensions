@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Coordinator, type NewSubagent, type ParentBinding } from "../extensions/subagents/coordinator.ts";
 import { SubagentStore, readChildEntries, rootIdentity } from "../extensions/subagents/store.ts";
-import { REPORT_TYPE, TERMINAL_TYPE, obligations, type RunRecord, type Outcome, type SubagentRecord } from "../extensions/subagents/state.ts";
+import { NOTICE_TYPE, REPORT_TYPE, TERMINAL_TYPE, obligations, type RunRecord, type Outcome, type SubagentRecord } from "../extensions/subagents/state.ts";
 import type { ChildRuntime, ChildRuntimeFactory } from "../extensions/subagents/runner.ts";
 import { loadRoles, replaceRoster } from "../extensions/subagents/configuration.ts";
 
@@ -129,6 +129,83 @@ test("busy delivery is full, durable, committed before receipt, and emitted once
   expect(f.store.state.runs[ack.runId].delivered).toBe(true);
   expect(f.service.beforeSettle()).toBeUndefined();
   await f.service.shutdown();
+});
+
+test("a reserved notice precedes later notices and the report across reattach and cold receipt recovery", async () => {
+  const f = fixture();
+  const actor = await f.service.invoke("task", { subagent: spec });
+  f.setIdle(true);
+  const first = f.service.notifyParent(actor, "native-1", "change course now");
+  expect(f.sent.map(message => message.customType)).toEqual([NOTICE_TYPE]);
+  expect(f.service.notifyParent(actor, "native-1", "change course now")).toBe(first);
+  expect(() => f.service.notifyParent(actor, "native-1", "replacement")).toThrow("Conflicting");
+  f.service.detach();
+  const second = f.service.notifyParent(actor, "native-2", "second finding");
+  f.factory.children[0].result.resolve({ status: "completed", text: "final result" });
+  await tick();
+  expect(() => f.service.notifyParent(actor, "late", "too late")).toThrow("current run");
+  f.setIdle(false);
+  f.service.attach(f.binding, f.factory);
+  expect(f.service.beforeSettle()).toBeUndefined(); // first idle wake still reserved
+  const { customType, content, display, details } = f.sent[0];
+  const receipt = f.parent.appendCustomMessageEntry(customType, content, display, details);
+  f.parent.branch(f.parent.getEntries()[0].id); // durable receipt off the active branch
+  await f.service.shutdown(); // no postCommit before cold reopen
+  const recovered = new Coordinator(new SubagentStore(f.directory, f.key), f.factory);
+  try {
+    recovered.attach(f.binding, f.factory);
+    expect(recovered.store.state.notices[0].receiptEntryId).toBe(receipt);
+    for (const id of [second, actor.runId]) {
+      const drafts = recovered.beforeSettle();
+      expect(drafts?.entries.map(entry => (entry.details as any).deliveryId)).toEqual([id]);
+      commit(f.parent, drafts);
+      recovered.postCommit();
+    }
+    expect(recovered.beforeSettle()).toBeUndefined();
+    expect(f.factory.children).toHaveLength(1);
+  } finally { await recovered.shutdown(); }
+});
+
+for (const diskOnly of [false, true]) test(`conflicting notice receipt stops delivery without acknowledgement, diskOnly=${diskOnly}`, async () => {
+  const f = fixture();
+  try {
+    const actor = await f.service.invoke("task", { subagent: spec });
+    f.service.notifyParent(actor, "call", "immutable notice");
+    const draft = f.service.beforeSettle()!.entries[0];
+    f.parent.appendCustomMessageEntry(draft.customType, diskOnly ? draft.content : "changed notice", true, draft.details);
+    if (diskOnly) {
+      const file = f.parent.getSessionFile()!;
+      writeFileSync(file, readFileSync(file, "utf8").replace("immutable notice", "changed on disk"));
+    }
+    expect(() => f.service.postCommit()).toThrow(/conflicting.*receipt/i);
+    expect(f.store.state.notices[0].delivered).toBe(false);
+    expect(() => f.service.notifyParent(actor, "another", "anything")).toThrow(/conflicting.*receipt/i);
+  } finally { await f.service.shutdown(); }
+});
+
+test("notice limits bound UTF-8 bytes, calls per run, and receiving backlog without dropping reports", async () => {
+  const f = fixture();
+  try {
+    for (let n = 0; n < 4; n++) {
+      const actor = await f.service.invoke("task", { subagent: spec });
+      expect(() => f.service.notifyParent(actor, "empty", "  ")).toThrow("nonempty");
+      expect(() => f.service.notifyParent(actor, "long", "é".repeat(2049))).toThrow("4096");
+      for (let i = 0; i < 16; i++) f.service.notifyParent(actor, `call-${i}`, "short finding");
+      expect(() => f.service.notifyParent(actor, "excess", "another")).toThrow("limit");
+      f.factory.children[n].result.resolve({ status: "completed", text: "still a final report" });
+    }
+    const last = await f.service.invoke("last", { subagent: spec });
+    expect(() => f.service.notifyParent(last, "first", "cannot queue yet")).toThrow("limit");
+    await tick();
+    // Siblings can share a boundary; each child's report follows all its receipts.
+    for (let i = 0; i <= 16; i++) {
+      const batch = f.service.beforeSettle();
+      expect(batch?.entries.map(entry => entry.customType)).toEqual(Array(4).fill(i < 16 ? NOTICE_TYPE : REPORT_TYPE));
+      commit(f.parent, batch);
+      f.service.postCommit();
+    }
+    expect(f.service.notifyParent(last, "first", "now fits")).toBeString();
+  } finally { await f.service.shutdown(); }
 });
 
 test("idle sends are not receipts; reload detach/reattach preserves work and prevents duplicate sends", async () => {
@@ -383,10 +460,18 @@ test("marker-to-registry crash repairs outcome; unmarked work is interrupted and
   reopened.close();
   const g = fixture();
   const interrupted = await g.service.invoke("never replay", { subagent: spec });
+  g.service.notifyParent(interrupted, "urgent", "finding before crash");
   g.service.detach();
   g.store.close();
   const recovered = new Coordinator(new SubagentStore(g.directory, g.key), g.factory);
   expect(recovered.store.state.runs[interrupted.runId].outcome?.status).toBe("interrupted");
+  recovered.attach(g.binding, g.factory);
+  for (const type of [NOTICE_TYPE, REPORT_TYPE]) {
+    const drafts = recovered.beforeSettle();
+    expect(drafts?.entries.map(entry => entry.customType)).toEqual([type]);
+    commit(g.parent, drafts);
+    recovered.postCommit();
+  }
   expect(g.factory.children).toHaveLength(1);
   await recovered.shutdown();
 });
@@ -568,7 +653,7 @@ for (const promptMode of ["append", "replace"] as const) test(`v1 delivered comp
   const childBytes = readFileSync(f.specialist.sessionFile);
   const rootBytes = readFileSync(f.parent.getSessionFile()!);
   const store = new SubagentStore(f.directory, f.key);
-  expect(store.state.version).toBe(3);
+  expect(store.state.version).toBe(4);
   expect(store.state.rootKey).toBe(f.key);
   expect(Object.keys(store.state.subagents)).toEqual([f.agentId]);
   expect(Object.keys(store.state.runs)).toEqual([f.runId]);
@@ -579,7 +664,7 @@ for (const promptMode of ["append", "replace"] as const) test(`v1 delivered comp
   expect(store.state.runs[f.runId]).toEqual({ ...savedInvocation, agentId: f.agentId, parentRunId: null, receiverRunId: null, phase: "terminal" });
   expect(store.childDirectory(f.agentId)).toBe(f.childDirectory);
   const persisted = JSON.parse(readFileSync(f.registry, "utf8"));
-  expect(persisted.version).toBe(3);
+  expect(persisted.version).toBe(4);
   expect(persisted).not.toHaveProperty("specialists");
   expect(persisted).not.toHaveProperty("invocations");
   expect(persisted.subagents[f.agentId]).not.toHaveProperty("description");
@@ -738,7 +823,7 @@ for (const corruption of ["foreign owner", "dangling current run", "dangling run
     expect(existsSync(join(f.store.directory, "owner.lock"))).toBe(false);
     writeFileSync(f.registry, f.bytes);
     const repaired = new SubagentStore(f.directory, f.key);
-    expect(repaired.state.version).toBe(3);
+    expect(repaired.state.version).toBe(4);
     repaired.close();
   });
 }
@@ -888,7 +973,7 @@ for (const delivered of [false, true]) test(`v2 migration preserves native files
   writeFileSync(join(f.store.directory, "registry.json"), JSON.stringify(v2));
   const migrated = new Coordinator(new SubagentStore(f.directory, f.key), f.factory);
   migrated.attach(f.binding, f.factory);
-  expect(migrated.store.state.version).toBe(3);
+  expect(migrated.store.state.version).toBe(4);
   expect(migrated.records[0].id).toBe(ack.agentId);
   const run = migrated.store.state.runs[ack.runId];
   expect(run).toMatchObject({ parentRunId: null, receiverRunId: null, phase: "terminal", delivered, outcome: { text: "OLD V2 FINAL" } });
@@ -916,7 +1001,8 @@ for (const invalid of ["cycle", "missing parent", "wrong receiver", "wrong initi
   const parent = await f.service.invoke("parent", { subagent: spec });
   const child = await f.service.invoke("child", { subagent: spec }, parent);
   await f.service.shutdown();
-  const state = f.service.snapshot();
+  const { notices: _notices, ...current } = f.service.snapshot();
+  const state = { ...current, version: 3 }; // Validate legacy data before replacing the registry.
   if (invalid === "cycle") state.subagents[parent.agentId].parentId = child.agentId;
   if (invalid === "missing parent") state.subagents[child.agentId].parentId = "missing";
   if (invalid === "wrong receiver") state.runs[child.runId].receiverRunId = child.runId;

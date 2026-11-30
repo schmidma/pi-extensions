@@ -13,7 +13,7 @@ beforeAll(() => initTheme("dark", false));
 const theme = { fg: (_token: string, value: string) => value, bold: (value: string) => value, getBgAnsi: () => "", style: (value: string) => value } as Theme;
 const keys = new TuiKeys(TUI_KEYBINDINGS) as KeybindingsManager;
 function fixture(count = 20) {
-  const state: SubagentState = { version: 3, rootKey: "root", subagents: {}, runs: {} };
+  const state: SubagentState = { version: 4, notices: [], rootKey: "root", subagents: {}, runs: {} };
   for (let i = 0; i < count; i++) {
     const id = `id-${i}`;
     const owner: SubagentRecord = { id, name: `Name ${i}`, parentId: "root", model: "fixture/model", requestedThinking: "low", effectiveThinking: "low",

@@ -24,7 +24,7 @@ const record = (id: string, parentId = "root", name = "Review authentication"): 
   id, parentId, name, model: "fixture/model", requestedThinking: "high", effectiveThinking: "low",
   generation: 1, cwd: "/tmp", projectTrusted: false, sessionFile: "", sessionId: "",
 });
-const state = (...records: SubagentRecord[]): SubagentState => ({ version: 3, rootKey: "root",
+const state = (...records: SubagentRecord[]): SubagentState => ({ version: 4, notices: [], rootKey: "root",
   subagents: Object.fromEntries(records.map(value => [value.id, value])), runs: {} });
 function run(owner: SubagentRecord, phase: RunRecord["phase"], status?: OutcomeStatus, generation = 1): RunRecord {
   return { id: `run-${owner.id}-${generation}`, agentId: owner.id, parentId: owner.parentId,

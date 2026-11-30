@@ -3,7 +3,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { FileEntry, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { NAME_LIMIT, TERMINAL_TYPE, validateName, type SubagentState, type RunRecord, type Outcome, type SubagentRecord } from "./state.ts";
+import { NAME_LIMIT, NOTICES_PER_RUN, TERMINAL_TYPE, obligations, validateName, validateNoticeMessage, type SubagentState, type RunRecord, type Outcome, type SubagentRecord } from "./state.ts";
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const levels = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -19,7 +19,7 @@ export function validateOutcome(value: unknown): asserts value is Outcome {
     (value.diagnostic === undefined || typeof value.diagnostic === "string"), "Corrupt subagent outcome");
 }
 function validateState(value: unknown, rootKey: string): asserts value is SubagentState {
-  invariant(object(value) && value.version === 3 && value.rootKey === rootKey && object(value.subagents) && object(value.runs), "Corrupt or incompatible subagent registry");
+  invariant(object(value) && value.version === 4 && value.rootKey === rootKey && object(value.subagents) && object(value.runs) && Array.isArray(value.notices), "Corrupt or incompatible subagent registry");
   for (const [id, record] of Object.entries(value.subagents)) {
     invariant(object(record) && record.id === id && typeof record.parentId === "string" && typeof record.name === "string" &&
       typeof record.cwd === "string" && typeof record.projectTrusted === "boolean" && typeof record.model === "string" &&
@@ -71,6 +71,29 @@ function validateState(value: unknown, rootKey: string): asserts value is Subage
         record.processedBy.runId === record.receiverRunId && typeof record.processedBy.assistantEntryId === "string", `Invalid report consumption ${id}`);
     }
   }
+  const callsByRun = new Map<string, Set<string>>();
+  for (const notice of value.notices) {
+    invariant(object(notice) && typeof notice.senderRunId === "string" && typeof notice.toolCallId === "string" && notice.toolCallId.length, "Invalid notice identity");
+    const sender = value.runs[notice.senderRunId];
+    invariant(object(sender) && notice.agentId === sender.agentId && notice.parentId === sender.parentId, "Invalid notice sender");
+    const calls = callsByRun.get(notice.senderRunId) ?? new Set<string>();
+    invariant(!calls.has(notice.toolCallId) && calls.size < NOTICES_PER_RUN && notice.id === `n-${notice.senderRunId}-${calls.size + 1}` && !value.runs[notice.id], "Invalid notice order or duplicate call");
+    calls.add(notice.toolCallId);
+    callsByRun.set(notice.senderRunId, calls);
+    validateNoticeMessage(notice.message);
+    invariant(typeof notice.delivered === "boolean" && (notice.delivered ? typeof notice.receiptEntryId === "string" : notice.receiptEntryId === undefined), "Invalid notice receipt");
+    if (notice.parentId === rootKey) {
+      invariant(notice.receiverRunId === null && notice.processedBy === undefined, "Invalid root notice");
+    } else {
+      const receiver = typeof notice.receiverRunId === "string" ? value.runs[notice.receiverRunId] : undefined;
+      const initiator = value.runs[String(sender.parentRunId)];
+      invariant(object(receiver) && object(initiator) && receiver.agentId === notice.parentId && Number(receiver.generation) >= Number(initiator.generation), "Invalid notice receiver");
+      if (notice.processedBy === undefined) {
+        invariant(sender.processedBy !== undefined || notice.receiverRunId === sender.receiverRunId, "Outstanding notice has a different receiver from its sender run");
+        invariant(!object(receiver.outcome) || receiver.outcome.status !== "completed", "Successful parent has an outstanding notice");
+      } else invariant(notice.delivered && object(notice.processedBy) && notice.processedBy.runId === notice.receiverRunId && typeof notice.processedBy.assistantEntryId === "string", "Invalid notice consumption");
+    }
+  }
 }
 /** Registry-only v1 migration. Native conversations, marker IDs and receipts stay untouched. */
 function migrateV1(value: Record<string, unknown>, rootKey: string): Record<string, unknown> {
@@ -94,7 +117,7 @@ function migrateV1(value: Record<string, unknown>, rootKey: string): Record<stri
   }));
   return { version: 2, rootKey, subagents, runs };
 }
-function migrateV2(value: Record<string, unknown>, rootKey: string): SubagentState {
+function migrateV2(value: Record<string, unknown>, rootKey: string): Record<string, unknown> {
   invariant(value.rootKey === rootKey && object(value.subagents) && object(value.runs), "Corrupt v2 subagent registry");
   const subagents = Object.fromEntries(Object.entries(value.subagents).map(([id, record]) => {
     invariant(object(record) && record.parentId === rootKey && strings(record.pendingChildren) && !record.pendingChildren.length &&
@@ -106,9 +129,7 @@ function migrateV2(value: Record<string, unknown>, rootKey: string): SubagentSta
     invariant(object(record), `Corrupt v2 run ${id}`);
     return [id, { ...record, parentRunId: null, receiverRunId: null, phase: record.outcome === undefined ? "running" : "terminal" }];
   }));
-  const migrated = { version: 3, rootKey, subagents, runs };
-  validateState(migrated, rootKey);
-  return migrated;
+  return { version: 3, rootKey, subagents, runs };
 }
 /** Unlike native open(), never treats missing, malformed, or foreign files as new sessions. */
 export function readChildEntries(record: Pick<SubagentRecord, "sessionFile" | "sessionId">): FileEntry[] {
@@ -143,10 +164,11 @@ export class SubagentStore {
     this.acquire();
     try {
       const path = join(this.directory, "registry.json");
-      const saved: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { version: 3, rootKey, subagents: {}, runs: {} };
-      const legacy = object(saved) && (saved.version === 1 || saved.version === 2);
+      const saved: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { version: 4, rootKey, subagents: {}, runs: {}, notices: [] };
+      const legacy = object(saved) && (saved.version === 1 || saved.version === 2 || saved.version === 3);
       const previous = object(saved) && saved.version === 1 ? migrateV1(saved, rootKey) : saved;
-      const state = object(previous) && previous.version === 2 ? migrateV2(previous, rootKey) : previous;
+      const v3 = object(previous) && previous.version === 2 ? migrateV2(previous, rootKey) : previous;
+      const state = object(v3) && v3.version === 3 ? { notices: [], ...v3, version: 4 } : v3;
       validateState(state, rootKey);
       this.state = state;
       // The existing exclusive writer lock covers validation and atomic replacement.
@@ -203,8 +225,8 @@ export class SubagentStore {
           marker = entry.data.outcome;
         }
       } catch (error) { diagnostic = String(error); }
-      const outstanding = Object.values(this.state.runs).filter(child => child.receiverRunId === run.id && !child.processedBy);
-      if (outstanding.length) diagnostic += ` Outstanding direct child runs: ${outstanding.map(child => `${child.agentId}/${child.id}`).join(", ")}.`;
+      const outstanding = obligations(this.state, run.id);
+      if (outstanding.length) diagnostic += ` Outstanding direct child work: ${outstanding.map(child => `${child.agentId}/${child.id}`).join(", ")}.`;
       this.finish(run, marker ?? { status: "interrupted", text: "", diagnostic });
     }
     this.save();

@@ -81,7 +81,7 @@ test("both surfaces reserve context metadata, update after commit/compaction, an
   const f = fixture();
   let renders = 0;
   const ui = { terminal: { rows: 32 }, requestRender() { renders++; } } as TUI;
-  const state: SubagentState = { version: 3, rootKey: "root", subagents: { child: record }, runs: {
+  const state: SubagentState = { version: 4, notices: [], rootKey: "root", subagents: { child: record }, runs: {
     run: { id: "run", agentId: "child", parentId: "root", parentRunId: null, receiverRunId: null, phase: "terminal", generation: 1,
       prompt: "task", boundary: null, startedAt: "2026-01-01", endedAt: "2026-01-02", delivered: false, outcome: { status: "completed", text: "response" } },
   } };

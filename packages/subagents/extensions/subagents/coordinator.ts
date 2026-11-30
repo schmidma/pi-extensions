@@ -6,9 +6,9 @@ import type { ContextUsage } from "@earendil-works/pi-coding-agent";
 import { ColdSessionSource } from "./source.ts";
 import { readContextUsage } from "./context-usage.ts";
 import type { ChildHooks, ChildRuntime, ChildRuntimeFactory } from "./runner.ts";
-import { REPORT_TYPE, obligations, subagentLabel, validateName, type RunRecord, type Outcome, type SubagentRecord, type SubagentState } from "./state.ts";
-import { Mailbox, reportDraft, type ParentBinding } from "./delivery.ts";
-import { bridgeContext, registerBridge } from "./bridge.ts";
+import { NOTICES_PER_RUN, OUTSTANDING_NOTICES, mailItems, obligations, ready, subagentLabel, validateName, validateNoticeMessage, type RunRecord, type Outcome, type SubagentRecord, type SubagentState } from "./state.ts";
+import { Mailbox, deliveryDraft, deliveryText, type ParentBinding } from "./delivery.ts";
+import { bridgeContext, registerBridge, registerParentNotifier } from "./bridge.ts";
 import { exactModel, loadRoles } from "./configuration.ts";
 export type { ParentBinding } from "./delivery.ts";
 
@@ -131,6 +131,8 @@ export class Coordinator {
     const record = this.store.state.subagents[actor.agentId];
     const run = this.store.state.runs[actor.runId];
     if (!record || record.currentRun !== actor.runId || !run || run.agentId !== actor.agentId || run.outcome) throw new Error("Subagent caller no longer owns its current run");
+    const live = this.live.get(actor.agentId);
+    if (!live || live.stopping || live.finalizing) throw new Error("Subagent caller is stopping or finalizing");
     return actor.agentId;
   }
   owned(id: string, actor?: Actor): SubagentRecord {
@@ -151,6 +153,7 @@ export class Coordinator {
     const roles = () => loadRoles(this.factory.agentDir!, record.cwd, record.projectTrusted);
     return {
       register: pi => {
+        registerParentNotifier(pi, (id, message) => this.notifyParent(this.actor(record.id), id, message));
         registerBridge(pi, { actor: () => this.actor(record.id),
           resolve: async () => {
             if (!this.factory.models || !this.factory.agentDir) throw new Error("Subagent delegation has no current model configuration");
@@ -167,36 +170,47 @@ export class Coordinator {
         return outcome === "completed" && !this.stopping ? mailbox.drafts() : [];
       },
       postCommit: () => { if (this.fault) throw this.fault; mailbox.postCommit(); },
-      prepare: messages => this.prepareReports(this.actor(record.id), messages),
+      prepare: messages => this.prepareDeliveries(this.actor(record.id), messages),
       processed: (ids, entry) => this.processed(this.actor(record.id), ids, entry),
       pendingChanged: () => this.drive(record.id),
     };
   }
-  private prepareReports(actor: Actor, input: AgentMessage[]): ReturnType<ChildHooks["prepare"]> {
+  private prepareDeliveries(actor: Actor, input: AgentMessage[]): ReturnType<ChildHooks["prepare"]> {
     this.checkActor(actor);
     this.mailbox(actor.agentId).reconcile();
     const messages = [...input];
-    const reports = obligations(this.store.state, actor.runId).filter(run => run.outcome && run.delivered).map(run => {
-      const draft = reportDraft(this.store, run);
+    const deliveries = obligations(this.store.state, actor.runId).filter(item => item.delivered);
+    const nextFromSender = new Map<string, AgentMessage>();
+    // Restore compacted/edited entries request-locally, not as second receipts.
+    // Walk backward so an older missing notice goes BEFORE its surviving successor.
+    const reports = deliveries.reverse().map(item => {
+      const draft = deliveryDraft(this.store, item);
       const content = draft.content as string;
-      const present = messages.some(message => message.role === "custom" && message.customType === REPORT_TYPE &&
-        (message.details as { deliveryId?: string } | undefined)?.deliveryId === run.id && message.content === content);
-      // Compaction, context edits and abandoned branches cannot consume a report.
-      // Restore it request-locally, retaining its single durable receipt identity.
-      if (!present) messages.push({ role: "custom", customType: REPORT_TYPE, content, display: true, details: draft.details, timestamp: Date.now() });
-      return { id: run.id, content };
+      let message = messages.find(message => message.role === "custom" && message.customType === draft.customType &&
+        (message.details as { deliveryId?: string } | undefined)?.deliveryId === item.id && deliveryText(message.content) === content);
+      if (!message) {
+        message = { role: "custom", customType: draft.customType, content, display: true, details: draft.details, timestamp: Date.now() };
+        const next = nextFromSender.get(item.agentId);
+        messages.splice(next ? messages.indexOf(next) : messages.length, 0, message);
+      }
+      nextFromSender.set(item.agentId, message);
+      return { id: item.id, content };
     });
-    return { messages, reports };
+    return { messages, reports: reports.reverse() };
   }
   private processed(actor: Actor, ids: string[], assistantEntryId: string): void {
     this.checkActor(actor);
     const mailbox = this.mailbox(actor.agentId);
     mailbox.reconcile();
-    const reports = ids.map(id => this.store.state.runs[id]);
-    if (reports.some(run => !run || run.parentId !== actor.agentId || run.receiverRunId !== actor.runId || !run.delivered || !run.receiptEntryId || !run.outcome)) this.fail(new Error("Invalid child report processing acknowledgement"));
+    const items = new Map(mailItems(this.store.state).map(item => [item.id, item]));
+    const deliveries = ids.map(id => {
+      const item = items.get(id);
+      if (!item || item.parentId !== actor.agentId || item.receiverRunId !== actor.runId || !item.delivered || !item.receiptEntryId || !ready(item)) this.fail(new Error("Invalid child message processing acknowledgement"));
+      return item;
+    });
     const file = mailbox.binding?.manager.getSessionFile();
     if (!file) this.fail(new Error("Receiver has no native transcript"));
-    const changed = reports.filter(run => !run.processedBy);
+    const changed = deliveries.filter(item => !item.processedBy);
     if (!changed.length) return;
     try {
       const fd = openSync(file, "r");
@@ -235,8 +249,8 @@ export class Coordinator {
     subagent.currentRun = run.id;
     this.store.state.runs[run.id] = run;
     // Reservation and explicit adoption are one durable transition, before every await.
-    if (resume) for (const childRun of Object.values(this.store.state.runs)) {
-      if (childRun.parentId === subagent.id && !childRun.processedBy) childRun.receiverRunId = run.id;
+    if (resume) for (const item of mailItems(this.store.state)) {
+      if (item.parentId === subagent.id && !item.processedBy) item.receiverRunId = run.id;
     }
     this.save();
     let live = this.live.get(subagent.id);
@@ -301,7 +315,7 @@ export class Coordinator {
       if (runtime.pending?.diagnostic) outcome = { status: "error", text: "", diagnostic: runtime.pending.diagnostic };
       if (live.stopping || this.stopping) outcome = { status: "interrupted", text: "", diagnostic: "Main session shut down." };
       if (outcome.status === "completed" && (obligations(this.store.state, run.id).some(child => child.delivered) || runtime.pending?.unprocessed)) {
-        outcome = { status: "error", text: "", diagnostic: "A received child report or pending-work completion was not included in a successful assistant response; explicit resume is required." };
+        outcome = { status: "error", text: "", diagnostic: "A received child message or pending-work completion was not included in a successful assistant response; explicit resume is required." };
       }
       // Reserve finalization synchronously with the success decision. Steering
       // either joins this run first, or observes the closed reservation and rejects.
@@ -321,8 +335,8 @@ export class Coordinator {
     const run = subagent?.currentRun ? this.store.state.runs[subagent.currentRun] : undefined;
     const live = this.live.get(id);
     if (!run || run.phase !== "waiting" || !live?.runtime || live.running || live.preparing || live.finalizing || live.stopping || this.stopping || this.fault) return;
-    const ready = obligations(this.store.state, run.id).some(child => child.outcome) || live.runtime.pending?.ready || live.runtime.pending?.diagnostic;
-    if (ready || live.guidance.length) this.startCycle(subagent, run, live);
+    const hasInput = obligations(this.store.state, run.id).some(ready) || live.runtime.pending?.ready || live.runtime.pending?.diagnostic;
+    if (hasInput || live.guidance.length) this.startCycle(subagent, run, live);
   }
   private async finalize(subagent: SubagentRecord, run: RunRecord, outcome: Outcome, live: LiveChild, runtime: ChildRuntime): Promise<void> {
     live.finalizing = true;
@@ -352,16 +366,39 @@ export class Coordinator {
     const outstanding = obligations(this.store.state, run.id);
     if (outcome.status === "completed" && (outstanding.length || runtime?.pending?.pending)) throw new Error("Cannot publish a provisional subagent report");
     if (outstanding.length) outcome = { ...outcome, diagnostic: [outcome.diagnostic,
-      `Outstanding direct child runs (not cancelled): ${outstanding.map(child => `${child.agentId}/${child.id}`).join(", ")}`].filter(Boolean).join("\n") };
+      `Outstanding direct child work (not cancelled): ${outstanding.map(child => `${child.agentId}/${child.id}`).join(", ")}`].filter(Boolean).join("\n") };
     runtime?.marker(run.id, outcome);
     this.store.finish(run, outcome);
     const live = this.live.get(subagent.id);
     if (live) live.guidance = [];
     this.save();
-    if (!this.stopping) {
-      this.mailbox(run.parentId).changed();
-      if (run.parentId !== this.store.rootKey) this.drive(run.parentId);
+    this.wakeParent(run);
+  }
+  private wakeParent(run: RunRecord): void {
+    if (this.stopping) return;
+    this.mailbox(run.parentId).changed();
+    if (run.parentId !== this.store.rootKey) this.drive(run.parentId);
+  }
+  notifyParent(actor: Actor, toolCallId: string, message: string): string {
+    if (!actor) throw new Error("Only a subagent can notify its parent");
+    this.checkActor(actor);
+    validateNoticeMessage(message);
+    if (!toolCallId) throw new Error("A native notification call ID is required");
+    const { notices, runs } = this.store.state;
+    const run = runs[actor.runId];
+    const sent = notices.filter(notice => notice.senderRunId === run.id);
+    const previous = sent.find(notice => notice.toolCallId === toolCallId);
+    if (previous) {
+      if (previous.message !== message) throw new Error("Conflicting notification for the same tool call");
+      return previous.id;
     }
+    const outstanding = notices.filter(notice => notice.parentId === run.parentId && (notice.receiverRunId === null ? !notice.delivered : !notice.processedBy));
+    if (sent.length >= NOTICES_PER_RUN || outstanding.length >= OUTSTANDING_NOTICES) throw new Error("Parent notification limit reached; include further updates in the final report.");
+    const id = `n-${run.id}-${sent.length + 1}`;
+    notices.push({ id, message, toolCallId, senderRunId: run.id, agentId: run.agentId, parentId: run.parentId, receiverRunId: run.receiverRunId, delivered: false });
+    this.save();
+    this.wakeParent(run);
+    return id;
   }
   steer(id: string, message: string, actor?: Actor): void {
     const subagent = this.owned(id, actor);
@@ -435,8 +472,8 @@ export class Coordinator {
   }
 }
 
-const PROCESS_KEY = Symbol.for("local.pi-subagents.services.v7");
-const LEGACY_PROCESS_KEYS = [1, 2, 3, 4, 5, 6].map(version => Symbol.for(`local.pi-subagents.services.v${version}`));
+const PROCESS_KEY = Symbol.for("local.pi-subagents.services.v8");
+const LEGACY_PROCESS_KEYS = [1, 2, 3, 4, 5, 6, 7].map(version => Symbol.for(`local.pi-subagents.services.v${version}`));
 type ProcessRegistry = Map<string, Coordinator>;
 type LegacyServices = Map<string, { shutdown(): Promise<void> }>;
 function legacyServices(): LegacyServices[] {

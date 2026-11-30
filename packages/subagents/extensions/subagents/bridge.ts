@@ -20,6 +20,16 @@ function accepted(ack: Awaited<ReturnType<Coordinator["invoke"]>>) {
   const details = { name, agent_id: agentId, run_id: runId, ...rest };
   return { content: [{ type: "text" as const, text: `Subagent ${ack.name} accepted. Its report will arrive automatically. If blocked on this report, end your turn; do not sleep or poll.\n${JSON.stringify(details)}` }], details };
 }
+/** Installed by managed-child hooks only. No model lookup, destination or async identity gap. */
+export function registerParentNotifier(pi: ExtensionAPI, queue: (toolCallId: string, message: string) => string): void {
+  pi.registerTool({ name: "notify_parent", label: "Notify parent", exposure: "model-only",
+    description: "Notify your immediate parent of something important that cannot wait for your final report. Do not send routine progress.",
+    parameters: Type.Object({ message: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    async execute(toolCallId, { message }) {
+      const noticeId = queue(toolCallId, message);
+      return { content: [{ type: "text", text: `Notification ${noticeId} durably queued for your parent; this is not a read receipt.` }], details: { notice_id: noticeId } };
+    } });
+}
 export function registerBridge(pi: ExtensionAPI, access: BridgeAccess): void {
   let presentationService: Coordinator | undefined;
   const lookup = (id: string) => access.lookup?.(id) ?? presentationService?.records.find(record => record.id === id);

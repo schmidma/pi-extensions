@@ -9,7 +9,7 @@ import subagents from "../extensions/subagents/index.ts";
 import { SubagentOverview } from "../extensions/subagents/overview.ts";
 import { NativeChildFactory, CHILD_TOOLS } from "../extensions/subagents/runner.ts";
 import { eligibleModels, exactModel, mirrorModelRuntime, ModelConfiguration } from "../extensions/subagents/configuration.ts";
-import { REPORT_TYPE, TERMINAL_TYPE, type RunRecord, type SubagentRecord } from "../extensions/subagents/state.ts";
+import { NOTICE_TYPE, REPORT_TYPE, TERMINAL_TYPE, type RunRecord, type SubagentRecord } from "../extensions/subagents/state.ts";
 import { Coordinator, processServices, shutdownLegacyService } from "../extensions/subagents/coordinator.ts";
 import { SubagentStore, rootIdentity } from "../extensions/subagents/store.ts";
 import { acknowledgedRuns, relevantTree, RELEVANT_ACK_TYPE } from "../extensions/subagents/relevance.ts";
@@ -289,6 +289,7 @@ for (const confirmed of [true, false]) test(`terminal publication reserves and a
     expect(f.run.outcome).toBeUndefined();
     expect(f.service.beforeSettle()).toBeUndefined();
     expect(() => f.service.steer(f.ack.agentId, "too late")).toThrow("shutting down");
+    expect(() => f.service.notifyParent(f.ack, "late-call", "too late")).toThrow("finalizing");
     await expect(f.service.invoke("too early", { resume: f.ack.agentId })).rejects.toThrow("open run");
     release.resolve();
     await f.until(() => !!f.run.outcome);
@@ -971,7 +972,8 @@ test("shutdown during native prompt preflight cannot start a late provider reque
   expect(f.fake.calls()).toBe(0);
 });
 
-async function rootFixture(before: ((pi: ExtensionAPI) => void)[] = [], after: ((pi: ExtensionAPI) => void)[] = [], compaction?: { enabled: boolean; keepRecentTokens?: number }) {
+async function rootFixture(before: ((pi: ExtensionAPI) => void)[] = [], after: ((pi: ExtensionAPI) => void)[] = [], compaction?: { enabled: boolean; keepRecentTokens?: number },
+  onError = (error: { error: string }) => { throw new Error(error.error); }) {
   const f = await setup();
   if (compaction) writeFileSync(join(f.directory, "settings.json"), JSON.stringify({ retry: { enabled: false }, compaction, cacheWarming: "off" }));
   mkdirSync(join(f.directory, "agents"));
@@ -985,7 +987,7 @@ async function rootFixture(before: ((pi: ExtensionAPI) => void)[] = [], after: (
   const manager = SessionManager.create(f.directory, join(f.directory, "root"));
   const { session } = await createAgentSession({ cwd: f.directory, agentDir: f.directory, modelRuntime: f.runtime, model: f.model,
     scopedModels: [{ model: f.model, thinkingLevel: "high" }], resourceLoader: loader, settingsManager: settings, sessionManager: manager });
-  await session.bindExtensions({ mode: "print", onError: error => { throw new Error(error.error); } });
+  await session.bindExtensions({ mode: "print", onError });
   const cleanup = async () => {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
@@ -1448,11 +1450,12 @@ test("native root compaction may summarize earlier reports before the main reque
     "SECOND FULL REPORT: retry only idempotent operations. " + "b".repeat(6000)];
   const summary = "Subagent findings: cache invalidation is required; retry only idempotent operations. Main should apply both recommendations.";
   const cuts: string[] = [];
+  let summarized: string;
   const f = await rootFixture([pi => pi.on("session_before_compact", event => {
     const p = event.preparation;
     cuts.push(p.firstKeptEntryId);
     expect(event.reason).toBe("threshold");
-    expect(JSON.stringify([...p.messagesToSummarize, ...p.turnPrefixMessages])).toContain(reports[0]);
+    summarized = JSON.stringify([...p.messagesToSummarize, ...p.turnPrefixMessages]);
     return { compaction: { summary, firstKeptEntryId: p.firstKeptEntryId, tokensBefore: p.tokensBefore } };
   })], [], { enabled: true, keepRecentTokens: 1 });
   try {
@@ -1465,10 +1468,15 @@ test("native root compaction may summarize earlier reports before the main reque
     const receipts = f.manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === REPORT_TYPE);
     expect(receipts).toHaveLength(2);
     expect(cuts[0]).toBe(receipts[1].id); // Use the SDK-selected cut, not a forced boundary.
+    // Sibling provider requests may start in either order. The receipt order,
+    // not the fixture's request order, determines which report Pi compacts.
+    const ordered = receipts.map(receipt => reports.find(text => receipt.type === "custom_message" && typeof receipt.content === "string" && receipt.content.endsWith(text))!);
+    expect(new Set(ordered)).toEqual(new Set(reports));
+    expect(summarized!).toContain(ordered[0]);
     for (const messages of [f.manager.buildSessionProjection().messages, receiving.context.messages]) {
       const text = JSON.stringify(messages);
-      expect(text).not.toContain(reports[0]);
-      expect(text).toContain(reports[1]);
+      expect(text).not.toContain(ordered[0]);
+      expect(text).toContain(ordered[1]);
       expect(text).toContain(summary);
     }
     receiving.finish("Apply cache invalidation and restrict retries to idempotent operations.");
@@ -1480,8 +1488,8 @@ test("native root compaction may summarize earlier reports before the main reque
     const diskReceipts = disk.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === REPORT_TYPE);
     expect(diskReceipts).toHaveLength(2);
     const saved = JSON.parse(readFileSync(join(service.store.directory, "registry.json"), "utf8"));
-    expect(saved.version).toBe(3);
-    for (const [index, report] of reports.entries()) {
+    expect(saved.version).toBe(4);
+    for (const [index, report] of ordered.entries()) {
       const receipt = diskReceipts[index];
       if (receipt.type !== "custom_message") throw new Error("expected native receipt");
       expect(receipt.content).toContain(report);
@@ -1501,6 +1509,150 @@ test("native root compaction may summarize earlier reports before the main reque
     expect(disk.getEntries().filter(entry => entry.type === "custom" && entry.customType === "subagents.root-reports-processed.v1")).toHaveLength(0);
     expect(f.session.getLastAssistantText()).toBe("Apply cache invalidation and restrict retries to idempotent operations.");
   } finally { await f.cleanup(); }
+}, 10000);
+
+test("a normalized idle notice clears its wake reservation and does not block the final report", async () => {
+  const f = await rootFixture([], [pi => pi.on("message_end", ({ message }) => {
+    if (message.role === "custom" && message.customType === NOTICE_TYPE && typeof message.content === "string") {
+      return { message: { ...message, content: [{ type: "text", text: message.content }] } };
+    }
+  })]);
+  try {
+    const { rootRun, children, parent } = await delegate(f);
+    const actor = acknowledgement(f.session);
+    const service = processServices().get(rootIdentity(f.manager))!;
+    parent.finish("yield");
+    await bounded(rootRun);
+    service.notifyParent(actor, "idle", "idle finding");
+    (await bounded(f.fake.next())).finish("received finding");
+    await bounded(f.session.waitForIdle());
+    const notice = service.store.state.notices[0];
+    const receipt = f.manager.getEntry(notice.receiptEntryId!);
+    expect(receipt?.type === "custom_message" && Array.isArray(receipt.content)).toBe(true);
+    children[0].finish("final after finding");
+    const final = await bounded(f.fake.next());
+    expect(JSON.stringify(final.context.messages)).toContain("final after finding");
+    final.finish("done");
+    await bounded(f.session.waitForIdle());
+    expect(f.manager.getEntries().flatMap(e => e.type === "custom_message" ? [e.customType] : [])).toEqual([NOTICE_TYPE, REPORT_TYPE]);
+  } finally { await f.cleanup(); }
+}, 10000);
+
+test("an idle notice committed without its metadata faults instead of leaving an invisible wake reservation", async () => {
+  const errors: string[] = [];
+  const f = await rootFixture([], [pi => pi.on("message_end", ({ message }) => {
+    if (message.role === "custom" && message.customType === NOTICE_TYPE) return { message: { ...message, details: undefined } };
+  })], undefined, error => { errors.push(error.error); });
+  try {
+    const { rootRun, parent } = await delegate(f);
+    const service = processServices().get(rootIdentity(f.manager))!;
+    parent.finish("yield");
+    await bounded(rootRun);
+    const id = service.notifyParent(acknowledgement(f.session), "idle", "release on hold");
+    const receiving = await bounded(f.fake.next());
+    expect(JSON.stringify(receiving.context.messages)).toContain(`notice_id: ${id}`);
+    receiving.finish("received finding");
+    await bounded(f.session.waitForIdle());
+    expect(errors.join("\n")).toContain(`Conflicting native receipt for notice ${id}`);
+    expect(() => service.reconcile()).toThrow(`Conflicting native receipt for notice ${id}`);
+    expect(service.store.state.notices[0].delivered).toBe(false);
+    expect(f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === NOTICE_TYPE)).toHaveLength(1);
+  } finally { await f.cleanup(); }
+}, 10000);
+
+test("a filtered busy boundary cannot reorder notices or reports across child resumes", async () => {
+  let stripped = false;
+  const f = await rootFixture([], [pi => pi.on("turn_end", event => {
+    if (!event.entries.some(e => e.type === "custom_message" && e.customType === NOTICE_TYPE)) return;
+    if (!stripped) {
+      stripped = true;
+      return { entries: event.entries.filter(e => e.type !== "custom_message" || e.customType !== NOTICE_TYPE) };
+    }
+    return { entries: event.entries.map(e => e.type === "custom_message" && e.customType === NOTICE_TYPE && typeof e.content === "string"
+      ? { ...e, content: [{ type: "text" as const, text: e.content }] } : e) };
+  })]);
+  try {
+    const { rootRun, children, parent } = await delegate(f);
+    const actor = acknowledgement(f.session);
+    const service = processServices().get(rootIdentity(f.manager))!;
+    const ids = [service.notifyParent(actor, "first", "first notice"), service.notifyParent(actor, "second", "second notice"), actor.runId];
+    children[0].finish("first report");
+    await tick();
+    const resumed = await service.invoke("more work", { resume: actor.agentId });
+    const child = await bounded(f.fake.next());
+    ids.push(service.notifyParent(resumed, "first", "new generation notice"), resumed.runId);
+    child.finish("new generation report");
+    await tick();
+    parent.finish("yield");
+    for (let turn = 0; turn <= ids.length; turn++) {
+      const next = await bounded(f.fake.next());
+      const entries = f.manager.getEntries().filter(e => e.type === "custom_message");
+      expect(stripped).toBe(true);
+      expect(entries.map(e => (e.details as any).deliveryId)).toEqual(ids.slice(0, entries.length));
+      // Both the native history and each actual provider request must see a prefix
+      // of the same sequence, whether the retry used turn_end or before_settle.
+      const seen = next.context.messages.flatMap(m => {
+        if (m.role !== "user") return [];
+        const text = typeof m.content === "string" ? m.content : m.content.flatMap(b => b.type === "text" ? [b.text] : []).join("");
+        const id = text.match(/^notice_id: (.+)$/m) ?? text.match(/^run_id: (.+)$/m);
+        return id ? [id[1]] : [];
+      });
+      expect(seen).toEqual(ids.slice(0, entries.length));
+      next.finish("continue");
+      if (seen.length === ids.length) break;
+    }
+    await bounded(rootRun);
+    expect(f.manager.getEntries().some(e => e.type === "custom_message" && e.customType === NOTICE_TYPE && Array.isArray(e.content))).toBe(true);
+    expect(service.store.state.notices.every(n => n.delivered)).toBe(true);
+    expect(service.store.state.runs[resumed.runId].delivered).toBe(true);
+  } finally { await f.cleanup(); }
+}, 10000);
+
+test("urgent notice reaches the next safe root boundary and steering reaches the same child before its job exits", async () => {
+  const entered = deferred<void>(), release = deferred<void>();
+  const f = await rootFixture([pi => pi.registerTool({ name: "hold", label: "Hold", description: "Gated root tool", parameters: Type.Object({}),
+    async execute() { entered.resolve(); await release.promise; return { content: [], details: {} }; } })]);
+  const gate = join(f.directory, "finish-job");
+  try {
+    const entry = new URL("../../background-bash/extensions/background-bash/index.ts", import.meta.url).pathname;
+    writeFileSync(join(f.directory, "settings.json"), JSON.stringify({ retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: "off", extensions: [entry] }));
+    const { rootRun, parent, children: [child] } = await delegate(f);
+    const actor = acknowledgement(f.session);
+    const service = processServices().get(rootIdentity(f.manager))!;
+    expect(f.session.getActiveToolNames()).not.toContain("notify_parent");
+    parent.finish("", "toolUse", [{ type: "toolCall", name: "hold", id: "busy", arguments: {} }]);
+    await bounded(entered.promise);
+    child.finish("", "toolUse", [{ type: "toolCall", name: "bash", id: "long-test", arguments: {
+      command: `while [ ! -f '${gate}' ]; do sleep .01; done; printf job-finished`, background: true } },
+      { type: "toolCall", name: "notify_parent", id: "urgent", arguments: { message: "Pause the release; checks still running" } }]);
+    const ack = await bounded(f.fake.next());
+    expect(JSON.stringify(ack.context)).toContain("durably queued");
+    const waiting = deferred<void>();
+    const off = service.subscribe(() => { if (service.store.state.runs[actor.runId].phase === "waiting") waiting.resolve(); });
+    ack.finish("checking remaining results");
+    await bounded(waiting.promise); off();
+    expect(f.manager.getEntries().filter(entry => entry.type === "custom_message")).toHaveLength(0);
+    release.resolve();
+    const notified = await bounded(f.fake.next());
+    expect(JSON.stringify(notified.context)).toContain("Pause the release; checks still running");
+    notified.finish("", "toolUse", [{ type: "toolCall", name: "steer_subagent", id: "reply", arguments: { agent_id: actor.agentId, message: "check the release candidate" } }]);
+    const turns = [await bounded(f.fake.next()), await bounded(f.fake.next())];
+    const guided = turns.find(turn => hasUser(turn, "check the release candidate"))!;
+    expect(guided).toBeDefined();
+    expect(service.store.state.subagents[actor.agentId].currentRun).toBe(actor.runId);
+    guided.finish("checking the candidate");
+    turns.find(turn => turn !== guided)!.finish("await final checks");
+    await bounded(rootRun);
+    writeFileSync(gate, "finish");
+    const completion = await bounded(f.fake.next());
+    expect(JSON.stringify(completion.context)).toContain("[Pending work completion");
+    completion.finish("release checks complete");
+    const final = await bounded(f.fake.next());
+    expect(JSON.stringify(final.context)).toContain("release checks complete");
+    final.finish("done");
+    await bounded(f.session.waitForIdle());
+    expect(f.manager.getEntries().flatMap(entry => entry.type === "custom_message" ? [entry.customType] : [])).toEqual([NOTICE_TYPE, REPORT_TYPE]);
+  } finally { release.resolve(); writeFileSync(gate, "finish"); await f.cleanup(); }
 }, 10000);
 
 test("busy main batches full reports at the next tool boundary before settlement and native steering", async () => {
@@ -1739,7 +1891,7 @@ for (const mode of ["no-files", "unselected", "append", "replace"] as const) tes
       expect(context).toContain("native-base-instructions-for-child");
     }
     const tools = child.context.messages.flatMap(message => message.role === "system" ? message.toolsAdded ?? [] : []).map(tool => tool.name);
-    expect(tools.sort()).toEqual([...CHILD_TOOLS, "spawn_subagent", "resume_subagent", "steer_subagent"].sort());
+    expect(tools.sort()).toEqual([...CHILD_TOOLS, "spawn_subagent", "resume_subagent", "steer_subagent", "notify_parent"].sort());
     const ack = acknowledgement(f.session);
     const result = f.session.messages.find(message => message.role === "toolResult" && message.toolName === "spawn_subagent")!;
     const assertAcknowledgement = (toolName: string, toolCallId: string, request: Request) => {
@@ -1920,7 +2072,7 @@ for (const cold of [false, true]) test(`/subagents selects the second duplicate 
   } finally { await f.cleanup(); }
 });
 
-for (const version of [1, 2, 3, 4, 5, 6]) for (const reason of ["quit", "switch"] as const) test(`v${version} live upgrade requires restart and ${reason} closes the opaque legacy service`, async () => {
+for (const version of [1, 2, 3, 4, 5, 6, 7]) for (const reason of ["quit", "switch"] as const) test(`v${version} live upgrade requires restart and ${reason} closes the opaque legacy service`, async () => {
   const legacyKey = Symbol.for(`local.pi-subagents.services.v${version}`);
   const globals = globalThis as any;
   const previousLegacy = globals[legacyKey];
@@ -2576,6 +2728,101 @@ test("receipt without a successful subsequent assistant is not consumption; tool
     next.finish("CANONICAL FINAL");
     (await bounded(f.fake.next())).finish("main received");
     await bounded(f.session.waitForIdle());
+  } finally { await f.cleanup(); }
+}, 10000);
+
+test("provider input split inside an emoji is not proof of a complete notice", async () => {
+  const f = await waitingTree();
+  try {
+    const parent = (f.service.runtime(f.owner.agentId) as any).session as AgentSession;
+    const transform = parent.agent.transformContext;
+    parent.agent.transformContext = async (messages, signal) => (await transform?.(messages, signal) ?? messages).map(message => {
+      if (message.role !== "custom" || message.customType !== NOTICE_TYPE || typeof message.content !== "string") return message;
+      const cut = message.content.indexOf("🛑") + 1;
+      return { ...message, content: [{ type: "text", text: message.content.slice(0, cut) }, { type: "text", text: message.content.slice(cut) }] };
+    });
+    f.service.notifyParent({ agentId: f.leaf.id, runId: f.leaf.currentRun! }, "split", "stop 🛑 now");
+    const receiving = await bounded(f.fake.next());
+    expect(receiving.context.messages.some(m => m.role === "user" && Array.isArray(m.content) && m.content.length === 2 &&
+      m.content[0].type === "text" && m.content[0].text.endsWith("stop \ud83d") && m.content[1].type === "text" && m.content[1].text === "\uded1 now")).toBe(true);
+    receiving.finish("provisional success");
+    (await bounded(f.fake.next())).finish("root saw failed receiver");
+    await bounded(f.session.waitForIdle());
+    expect(f.service.store.state.runs[f.owner.runId].outcome?.status).toBe("error");
+    expect(f.service.store.state.notices[0].delivered).toBe(true);
+    expect(f.service.store.state.notices[0].processedBy).toBeUndefined();
+  } finally { await f.cleanup(); }
+}, 10000);
+
+test("filtered notice cannot complete its receiver; explicit resume restores compacted and queued notices without replay", async () => {
+  const f = await waitingTree();
+  try {
+    const sender = { agentId: f.leaf.id, runId: f.leaf.currentRun! };
+    const parent = (f.service.runtime(f.owner.agentId) as any).session as AgentSession;
+    const transform = parent.agent.transformContext;
+    parent.agent.transformContext = async (messages, signal) => (await transform?.(messages, signal) ?? messages)
+      .filter(message => message.role !== "custom" || message.customType !== NOTICE_TYPE);
+    f.service.notifyParent(sender, "one", "FIRST PRIVATE NOTICE");
+    const filtered = await bounded(f.fake.next());
+    expect(JSON.stringify(filtered.context)).not.toContain("FIRST PRIVATE NOTICE");
+    filtered.finish("incorrect provisional success");
+    const failure = await bounded(f.fake.next());
+    expect(f.service.store.state.runs[f.owner.runId].outcome?.status).toBe("error");
+    expect(JSON.stringify(failure.context)).not.toContain("FIRST PRIVATE NOTICE");
+    failure.finish("parent failed");
+    await bounded(f.session.waitForIdle());
+    f.service.notifyParent(sender, "two", "SECOND PRIVATE NOTICE");
+    const [first, second] = f.service.store.state.notices;
+    expect(first.delivered).toBe(true);
+    expect(first.processedBy).toBeUndefined();
+    expect(second.receiverRunId).toBe(f.owner.runId);
+    expect(second.delivered).toBe(false);
+    const disk = SessionManager.open(parent.sessionFile!);
+    disk.appendCompaction("summary without notices", disk.getLeafId()!, 1000);
+    expect(JSON.stringify(disk.buildSessionProjection().messages)).not.toContain(first.message);
+    const resumed = await f.service.invoke("recover", { resume: f.owner.agentId });
+    const restored = await bounded(f.fake.next());
+    const text = JSON.stringify(restored.context.messages);
+    expect(text).toContain(first.message);
+    expect(text.indexOf(second.message)).toBeGreaterThan(text.indexOf(first.message));
+    expect([first.receiverRunId, second.receiverRunId]).toEqual([resumed.runId, resumed.runId]);
+    const native = (f.service.runtime(f.owner.agentId) as any).session as AgentSession;
+    const entered = deferred<void>(), release = deferred<void>();
+    const emit = native.extensionRunner.emitBoundary.bind(native.extensionRunner);
+    const settling = spyOn(native.extensionRunner, "emitBoundary").mockImplementation(async (...args) => {
+      const result = await emit(...args);
+      if (args[0].type === "agent_before_settle") { entered.resolve(); await release.promise; }
+      return result;
+    });
+    try {
+      restored.finish("processed notices");
+      await bounded(entered.promise);
+      expect([first.processedBy?.runId, second.processedBy?.runId]).toEqual([resumed.runId, resumed.runId]);
+      expect(SessionManager.open(native.sessionFile!).getEntries().filter(entry => entry.type === "custom_message" && entry.customType === NOTICE_TYPE)).toHaveLength(2);
+      const calls = f.fake.calls();
+      // Native steering is closed. Notice, report and older guidance must share
+      // one continuation, not run concurrently with the prompt still settling.
+      f.service.steer(f.owner.agentId, "settlement guidance");
+      f.service.notifyParent(sender, "three", "LAST PRIVATE NOTICE");
+      expect(f.service.store.state.notices[2].receiverRunId).toBe(resumed.runId);
+      f.request.finish("leaf final");
+      await tick();
+      expect(f.fake.calls()).toBe(calls);
+      expect(f.service.store.state.runs[sender.runId].outcome?.status).toBe("completed");
+    } finally { release.resolve(); settling.mockRestore(); }
+    const last = await bounded(f.fake.next());
+    expect(hasUser(last, "settlement guidance")).toBe(true);
+    const batch = JSON.stringify(last.context.messages);
+    expect(batch).toContain("LAST PRIVATE NOTICE");
+    expect(batch).not.toContain("leaf final");
+    last.finish("processed last notice");
+    const final = await bounded(f.fake.next());
+    const withReport = JSON.stringify(final.context.messages);
+    expect(withReport.indexOf("leaf final")).toBeGreaterThan(withReport.indexOf("LAST PRIVATE NOTICE"));
+    final.finish("processed final");
+    (await bounded(f.fake.next())).finish("root done");
+    await bounded(f.session.waitForIdle());
+    expect(f.manager.getEntries().some(entry => entry.type === "custom_message" && entry.customType === NOTICE_TYPE)).toBe(false);
   } finally { await f.cleanup(); }
 }, 10000);
 
