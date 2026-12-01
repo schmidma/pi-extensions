@@ -12,15 +12,7 @@ pi install "$(pwd)/packages/open-sessions"
 
 Enable it globally so it sees **every interactive viewer**, including manual opens in different projects. Reload existing TUIs or start new ones. If you disable or remove this extension, restart Pi: `/reload` alone does not release its viewer lock. Print, JSON, RPC and pathless (`--no-session`) sessions are not enrolled.
 
-No Pi core patch is needed. To use Ctrl+D as a shortcut for `/session-close`, add this entry to `~/.pi/agent/keybindings.json` (or `keybindings.json` in your custom agent directory), then reload or restart Pi:
-
-```json
-{
-  "app.exit": []
-}
-```
-
-Ctrl+D runs `/session-close` from an empty main prompt and does nothing when the prompt contains text. Use Delete to delete forward. Disabling `app.exit` is user-wide: Ctrl+D will no longer quit Pi where this extension is not loaded.
+No Pi core patch or keybinding edits are needed. In tracked sessions, Ctrl+D runs `/session-close` by default from the focused, empty main prompt when no suggestions are open. With text in the prompt, Ctrl+D still deletes forward. Tree and dialog bindings are unchanged. If you previously added `"app.exit": []` to `keybindings.json`, remove that entry and reload Pi to restore the default. If your custom editor already controls the exit action, use `/session-close` directly.
 
 ## List and restore
 

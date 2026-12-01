@@ -1,32 +1,71 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import openSessions from '../extensions/open-sessions/index.ts';
+import { findPiHost, resolveHostPackage } from '../../../tests/pi-host.mjs';
 import { Registry } from '../lib/registry.mjs';
+
+// Exercise Pi's actual CustomEditor input routing without reading user settings.
+const host = findPiHost('PI_OPEN_SESSIONS_HOST');
+const hostEntry = resolveHostPackage(host, '@earendil-works/pi-coding-agent').entry;
+const { createJiti } = createRequire(join(host, 'package.json'))('jiti');
+const loadExtension = () => createJiti(import.meta.url, {
+  fsCache: false,
+  moduleCache: false,
+  alias: { '@earendil-works/pi-coding-agent': hostEntry },
+}).import('../extensions/open-sessions/index.ts', { default: true });
+const openSessions = await loadExtension();
+const { CustomEditor } = await import(hostEntry);
+const { Editor } = await import(resolveHostPackage(host, '@earendil-works/pi-tui').entry);
+const { KeybindingsManager } = await import(join(host, 'dist/core/keybindings.js'));
 
 const tokenKey = 'PI_OPEN_SESSIONS_TOKEN';
 const extensionPath = fileURLToPath(new URL('../extensions/open-sessions/index.ts', import.meta.url));
 const ownCloseCommand = { name: 'session-close', source: 'extension', sourceInfo: { path: extensionPath } };
 
+const ctrlD = '\x04';
+const plain = (value) => value;
+const theme = { borderColor: plain, selectList: { selectedPrefix: plain, selectedText: plain, description: plain, scrollInfo: plain, noMatch: plain } };
+
+function editorHost(bindings) {
+  const tui = { requestRender: () => ui.onRender?.() };
+  const keys = new KeybindingsManager(bindings);
+  const defaultEditor = new CustomEditor(tui, theme, keys);
+  let editor = defaultEditor, factory;
+  editor.focused = true;
+  const ui = {
+    get editor() { return editor; },
+    getEditorComponent: () => factory,
+    setEditorComponent(next) {
+      const text = editor.getText();
+      editor.focused = false;
+      factory = next; // Pi publishes the outermost factory before invoking it.
+      editor = next ? next(tui, theme, keys) : defaultEditor;
+      editor.setText(text);
+      editor.focused = true;
+    },
+  };
+  return ui;
+}
+
 function harness({
   path, sessionId, cwd = path && dirname(path), mode = 'tui', choose = () => undefined,
-  commandList = [ownCloseCommand], waitForIdle = async () => {},
+  commandList = [ownCloseCommand], waitForIdle = async () => {}, ui = editorHost(),
 } = {}, factory = openSessions) {
   const events = new Map();
   const commands = new Map();
-  const shortcuts = new Map();
   const notifications = [];
   const selects = [];
   const deliveries = [];
-  let shutdowns = 0, aborts = 0, idle = true, editorText = '', dispatched, commandContextValid = true;
+  let shutdowns = 0, aborts = 0, idle = true, dispatched, contextValid = true;
   factory({
     on: (event, handler) => events.set(event, handler),
     registerCommand: (name, command) => commands.set(name, command),
-    registerShortcut: (key, shortcut) => shortcuts.set(key, shortcut),
+    registerShortcut: (key) => assert.fail(`unexpected global shortcut: ${key}`),
     getCommands: () => commandList,
     sendUserMessage(text, options) {
       deliveries.push({ text, options });
@@ -43,23 +82,28 @@ function harness({
     isIdle: () => idle,
     abort: () => { aborts++; },
     waitForIdle,
-    ui: {
-      getEditorText: () => editorText,
-      select: async (title, options) => {
-        selects.push({ title, options });
-        return choose(options);
-      },
-      notify: (message, level) => notifications.push({ message, level }),
+    get ui() {
+      assert.ok(contextValid, 'accessed UI on an invalidated context');
+      return extensionUI;
     },
+  };
+  const extensionUI = {
+    getEditorComponent: ui.getEditorComponent,
+    setEditorComponent: ui.setEditorComponent,
+    select: async (title, options) => {
+      selects.push({ title, options });
+      return choose(options);
+    },
+    notify: (message, level) => notifications.push({ message, level }),
   };
   const commandCtx = {
     ...ctx,
     get mode() {
-      assert.ok(commandContextValid, 'accessed mode on an invalidated command context');
+      assert.ok(contextValid, 'accessed mode on an invalidated command context');
       return ctx.mode;
     },
     get sessionManager() {
-      assert.ok(commandContextValid, 'accessed sessionManager on an invalidated command context');
+      assert.ok(contextValid, 'accessed sessionManager on an invalidated command context');
       return ctx.sessionManager;
     },
   };
@@ -76,11 +120,11 @@ function harness({
     start: (reason = 'startup') => emit('session_start', { reason }),
     stop: (event = { reason: 'quit' }) => emit('session_shutdown', event),
     command: (name = 'open-sessions') => commands.get(name).handler('', commandCtx),
-    invalidateCommandContext: () => { commandContextValid = false; },
-    async ctrlD(text = '') {
-      editorText = text;
+    invalidateContext: () => { contextValid = false; },
+    ui,
+    async press(key = ctrlD) {
       dispatched = undefined;
-      await shortcuts.get('ctrl+d').handler(ctx);
+      ui.editor.handleInput(key);
       await dispatched;
     },
   };
@@ -149,17 +193,38 @@ test('enrolls an allocated file before persistence; /session-close forgets it at
   assert.deepEqual([...await f.rows()], []);
 });
 
-test('only an empty editor dispatches /session-close; another viewer keeps membership', linuxOnly, async (t) => {
+test('Ctrl+D forward-deletes a draft and only closes a focused, empty prompt without autocomplete', linuxOnly, async (t) => {
   const f = await fixture(t);
   const s = await f.session('shared');
   const tui = f.runtime(s);
   await tui.start();
   const other = f.registry.bind(s.path, s.sessionId);
-  await tui.ctrlD('draft');
-  await tui.ctrlD(' ');
+  const { editor } = tui.ui;
+  assert.equal(editor.embedWorkingStatus, true);
+  editor.setText('draft');
+  editor.handleInput('\x01'); // Start of line, so forward delete removes `d`.
+  await tui.press();
+  assert.equal(editor.getText(), 'raft');
+  editor.setText(' ');
+  await tui.press();
+  editor.setText('');
+  editor.focused = false;
+  await tui.press();
+  editor.focused = true;
+  const popup = Promise.withResolvers();
+  editor.setAutocompleteProvider({
+    getSuggestions: () => ({ items: [{ value: 'hello', label: 'hello' }, { value: 'help', label: 'help' }], prefix: '' }),
+    shouldTriggerFileCompletion: () => true,
+  });
+  tui.ui.onRender = () => { if (editor.isShowingAutocomplete()) popup.resolve(); };
+  editor.handleInput('\t');
+  await popup.promise;
+  await tui.press();
+  assert.equal(editor.isShowingAutocomplete(), true);
   assert.deepEqual(tui.deliveries, []);
   assert.equal(tui.shutdowns, 0);
-  await tui.ctrlD();
+  editor.handleInput('\x1b');
+  await tui.press();
   assert.deepEqual(tui.deliveries, [{ text: '/session-close', options: { expandPromptTemplates: true } }]);
   assert.equal(tui.shutdowns, 1);
   await tui.stop();
@@ -167,6 +232,84 @@ test('only an empty editor dispatches /session-close; another viewer keeps membe
   f.registry.leave(other);
   assert.deepEqual([...await f.rows()], [[s.path, 'not running']]);
   assert.equal(JSON.parse(await readFile(s.path, 'utf8')).id, s.sessionId);
+});
+
+test('the factory preserves a predecessor, composes under a later wrapper, and follows app.exit remaps', linuxOnly, async (t) => {
+  const f = await fixture(t);
+  const ui = editorHost({ 'app.exit': 'alt+x' });
+  const calls = [];
+  let original;
+  class ExistingEditor extends CustomEditor {
+    handleInput(data) {
+      calls.push(data);
+      super.handleInput(data);
+    }
+  }
+  ui.setEditorComponent((...args) => (original = new ExistingEditor(...args)));
+  const tui = f.runtime({ ...await f.session('composed'), ui });
+  await tui.start();
+  assert.equal(ui.editor, original);
+  const staleExit = ui.editor.onCtrlD;
+  const inner = ui.getEditorComponent();
+  const outer = (...args) => inner(...args);
+  ui.setEditorComponent(outer);
+  assert.equal(ui.editor, original);
+  await tui.start();
+  assert.equal(ui.getEditorComponent(), outer);
+  staleExit(); // A replaced editor cannot dispatch, even if its callback is retained.
+  await tui.press();
+  assert.deepEqual(tui.deliveries, []);
+  await tui.press('\x1bx');
+  assert.deepEqual(calls, [ctrlD, '\x1bx']);
+  assert.deepEqual(tui.notifications, []);
+  assert.equal(tui.shutdowns, 1);
+});
+
+test('existing exit behavior and incompatible editors are preserved, with one diagnostic', linuxOnly, async (t) => {
+  const f = await fixture(t);
+  for (const kind of ['explicit', 'incompatible']) {
+    const ui = editorHost();
+    let original, exits = 0;
+    const onCtrlD = () => { exits++; };
+    ui.setEditorComponent((...args) => {
+      if (kind === 'incompatible') return (original = new Editor(...args.slice(0, 2)));
+      original = new CustomEditor(...args);
+      original.onCtrlD = onCtrlD;
+      return original;
+    });
+    const tui = f.runtime({ ...await f.session(kind), ui });
+    await tui.start();
+    ui.setEditorComponent(ui.getEditorComponent());
+    assert.equal(ui.editor, original);
+    assert.equal(original.onCtrlD, kind === 'explicit' ? onCtrlD : undefined);
+    await tui.press();
+    assert.equal(exits, kind === 'explicit' ? 1 : 0);
+    assert.deepEqual(tui.deliveries, []);
+    assert.equal(tui.notifications.length, 1);
+    assert.match(tui.notifications[0].message, /Use \/session-close/);
+    await tui.command('session-close');
+    assert.equal(tui.shutdowns, 1);
+    await tui.stop();
+  }
+});
+
+test('a duplicate start cannot take ownership from the installed editor', linuxOnly, async (t) => {
+  const f = await fixture(t);
+  const session = await f.session('duplicate');
+  const ui = editorHost();
+  const original = f.runtime({ ...session, ui });
+  await original.start();
+  const originalFactory = ui.getEditorComponent();
+  const duplicate = f.runtime({ ...session, ui });
+  await duplicate.start();
+  assert.equal(ui.getEditorComponent(), originalFactory);
+  await duplicate.stop();
+  assert.deepEqual([...await f.rows()], [[session.path, 'running']]);
+  await original.press();
+  assert.equal(original.shutdowns, 1);
+  assert.equal(duplicate.shutdowns, 0);
+  await original.stop();
+  assert.deepEqual([...await f.rows()], []);
 });
 
 test('an unresolved or foreign /session-close is never sent by Ctrl+D', linuxOnly, async (t) => {
@@ -183,7 +326,7 @@ test('an unresolved or foreign /session-close is never sent by Ctrl+D', linuxOnl
   ]) {
     const tui = f.runtime({ ...s, commandList });
     await tui.start();
-    await tui.ctrlD();
+    await tui.press();
     assert.deepEqual(tui.deliveries, []);
     assert.equal(tui.shutdowns, 0);
     assert.equal(tui.notifications[0]?.level, 'warning');
@@ -216,8 +359,8 @@ test('a busy close aborts once and waits before requesting quit', linuxOnly, asy
   const tui = f.runtime({ ...s, waitForIdle: () => idle.promise });
   await tui.start();
   tui.idle = false;
-  const close = tui.ctrlD();
-  await tui.command('session-close'); // Repeat while the shortcut is still waiting.
+  const close = tui.press();
+  await tui.command('session-close'); // Repeat while the first close is still waiting.
   assert.equal(tui.aborts, 1);
   assert.equal(tui.shutdowns, 0);
   assert.deepEqual([...await f.rows()], [[s.path, 'running']]);
@@ -239,7 +382,7 @@ test('a pending close cannot follow a session replacement or a changed session i
   old.idle = false;
   const oldClose = old.command('session-close');
   await old.stop({ reason: 'resume', targetSessionFile: next.path });
-  old.invalidateCommandContext();
+  old.invalidateContext();
   const secondIdle = Promise.withResolvers();
   const replacement = f.runtime({ ...next, waitForIdle: () => secondIdle.promise });
   await replacement.start('resume');
@@ -301,11 +444,19 @@ test('reload retains its lock; new, resume and fork transfer on start, including
   await tui.emit('session_before_fork', { entryId: 'cancelled' });
   assert.deepEqual([...await f.rows()], [[current.path, 'running']]);
 
-  await tui.stop({ reason: 'reload' });
+  const old = tui, { ui } = old;
+  const staleExit = ui.editor.onCtrlD;
+  ui.setEditorComponent(undefined); // Pi clears its factory during runtime replacement.
+  await old.stop({ reason: 'reload' });
+  old.invalidateContext();
   assert.deepEqual([...await f.rows()], [[current.path, 'running']]);
-  const { default: reloadedFactory } = await import('../extensions/open-sessions/index.ts?reload');
-  tui = f.runtime(current, reloadedFactory);
+  assert.equal(ui.getEditorComponent(), undefined);
+  const reloadedFactory = await loadExtension();
+  tui = f.runtime({ ...current, ui }, reloadedFactory);
   await tui.start('reload');
+  staleExit();
+  assert.deepEqual(old.deliveries, []);
+  assert.equal(typeof ui.editor.onCtrlD, 'function');
   assert.deepEqual([...await f.rows()], [[current.path, 'running']]);
 
   for (const reason of ['new', 'resume', 'fork']) {
@@ -334,6 +485,7 @@ test('switch to a replaced file retires old presence without retargeting the sta
   await tui.stop({ reason: 'resume' });
   const replacement = f.runtime({ ...stale, sessionId: 'different' });
   await replacement.start('resume');
+  assert.equal(replacement.ui.getEditorComponent(), undefined);
   const [row] = f.registry.list();
   assert.deepEqual([...await f.rows()], [[stale.path, 'not running']]);
   assert.equal(row.sessionId, 'stale');
@@ -348,8 +500,8 @@ test('non-interactive modes never enroll, close, or open the picker', linuxOnly,
     await run.start();
     await run.command();
     await run.command('session-close');
-    await run.ctrlD();
     await run.stop();
+    assert.equal(run.ui.getEditorComponent(), undefined);
     assert.equal(run.shutdowns, 0);
     assert.deepEqual(run.deliveries, []);
     assert.deepEqual(run.selects, []);
@@ -418,10 +570,15 @@ test('rejected restore never falls back to enrollment or forgets the original', 
   }
 });
 
-test('a pathless TUI can use the native picker; empty and cancel do not launch', linuxOnly, async (t) => {
+test('a pathless TUI keeps its editor and can use the native picker; empty and cancel do not launch', linuxOnly, async (t) => {
   const f = await fixture(t);
   const tui = f.runtime();
+  const predecessor = (...args) => new CustomEditor(...args);
+  tui.ui.setEditorComponent(predecessor);
+  const editor = tui.ui.editor;
   await tui.start();
+  assert.equal(tui.ui.getEditorComponent(), predecessor);
+  assert.equal(tui.ui.editor, editor);
   await tui.command('session-close');
   assert.equal(tui.shutdowns, 0);
   assert.match(tui.notifications.pop().message, /no tracked session/);

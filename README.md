@@ -28,7 +28,7 @@ use that directory instead in all package guides.
 
 Tests require Node with TypeScript and `node:sqlite` support, plus Bun.
 On Linux, open-sessions tests also require util-linux `flock` on `PATH`.
-Copy-code, subagent, and tool-replay tests also require Pi installed on `PATH`:
+Copy-code, open-sessions, subagent, and tool-replay tests also require Pi installed on `PATH`:
 
 ```sh
 npm test
