@@ -12,7 +12,8 @@
       "./extensions/minimal-statusline.ts",
       "./extensions/working-prompt/index.ts",
       "./extensions/write-head-tail-preview.ts",
-      "./extensions/tool-lifecycle/index.ts"
+      "./extensions/tool-lifecycle/index.ts",
+      "./extensions/thinking-header/index.ts"
     ],
     "skills": [],
     "prompts": [],
