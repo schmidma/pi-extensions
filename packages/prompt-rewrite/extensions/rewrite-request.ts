@@ -1,5 +1,5 @@
 import type { UserMessage } from "@earendil-works/pi-ai/compat";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { loadModelConfig } from "./model-config.ts";
 
 export type RewriteResult =
@@ -15,7 +15,69 @@ function cancelled(signal: AbortSignal, error: unknown): boolean {
 	return signal.aborted || (error instanceof Error && error.name === "AbortError");
 }
 
-// Capture the current model once, but prepare anew for every shortcut invocation.
+const MAX_HISTORY_LENGTH = 6_000;
+
+function truncatedExcerpt(role: "user" | "assistant", text: string, budget: number): string | undefined {
+	const marker = " [truncated]";
+	let remaining = budget - JSON.stringify({ role, text: marker }).length;
+	let end = 0;
+	// Iterate whole code points and count their JSON-escaped length without the quotes.
+	for (const char of text) {
+		remaining -= JSON.stringify(char).length - 2;
+		if (remaining < 0) break;
+		end += char.length;
+	}
+	return end ? JSON.stringify({ role, text: text.slice(0, end) + marker }) : undefined;
+}
+
+function recentConversation(entries: readonly SessionEntry[]): string | undefined {
+	const excerpts: string[] = [];
+	const edited = new Set<string>();
+	let hasReply = false;
+	let remaining = MAX_HISTORY_LENGTH - 2; // JSON array brackets
+
+	// Walk newest first so the budget favors recent text and tool-heavy turns
+	// contribute only their latest conversational reply.
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "context_edit") {
+			edited.add(entry.targetId);
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "user") {
+			hasReply = false;
+		} else if (message.role !== "assistant" || hasReply || message.stopReason === "error" || message.stopReason === "aborted") {
+			continue;
+		}
+		// Neither omitted originals nor extension-authored replacements are dialogue.
+		if (edited.has(entry.id)) continue;
+		const { role, content } = message;
+		// Older or imported session entries may not have valid content.
+		if (typeof content !== "string" && !Array.isArray(content)) continue;
+		const parts = typeof content === "string" ? [content] :
+			content.flatMap((block) => block.type === "text" ? [block.text] : []);
+		// Pi embeds CLI file attachments and expanded skills in ordinary text blocks.
+		// Drop the entire block rather than risk forwarding part of an embedded file.
+		const text = parts.filter((part) => !/<(?:file|skill) name=/.test(part)).join("\n").trim();
+		if (!text) continue;
+		if (excerpts.length) remaining--; // JSON array separator
+		const excerpt = text.length <= remaining ? JSON.stringify({ role, text }) : undefined;
+		if (!excerpt || excerpt.length > remaining) {
+			const partial = truncatedExcerpt(role, text, remaining);
+			if (partial) excerpts.push(partial);
+			break;
+		}
+		excerpts.push(excerpt);
+		remaining -= excerpt.length;
+		if (role === "assistant") hasReply = true;
+	}
+
+	return excerpts.length ? `[${excerpts.reverse().join(",")}]` : undefined;
+}
+
+// Capture the current model and conversation once per shortcut invocation.
 export function prepareRewrite(ctx: ExtensionContext, configPath: string, original: string, systemPrompt: string) {
 	const current = ctx.model;
 	const config = loadModelConfig(configPath);
@@ -28,9 +90,12 @@ export function prepareRewrite(ctx: ExtensionContext, configPath: string, origin
 	if (!initial) {
 		throw new Error(override ? `Configured rewrite model unavailable: ${config.provider}/${config.model}` : "No rewrite model available");
 	}
+	const background = recentConversation(ctx.sessionManager.buildContextEntries());
 	const message: UserMessage = {
 		role: "user",
-		content: [{ type: "text", text: original }],
+		content: [{ type: "text", text: background
+			? `Recent conversation (background only, JSON):\n${background}\n\nCurrent draft:\n${original}`
+			: `Current draft:\n${original}` }],
 		timestamp: Date.now(),
 	};
 	return {

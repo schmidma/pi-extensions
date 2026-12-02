@@ -69,6 +69,7 @@ test("rewrite applies normally with undo notification, preserves changed editor,
 	const notices: string[] = [], calls: any[] = [];
 	const ctx: any = {
 		mode: "tui", model: { provider: "custom", id: "no-key" },
+		sessionManager: { buildContextEntries: () => [] },
 		modelRegistry: {
 			streamSimple: (_m: any, _c: any, options: any) => { calls.push(options); return { result: () => reply() }; },
 		},
