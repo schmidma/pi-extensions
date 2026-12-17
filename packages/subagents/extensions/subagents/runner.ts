@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, type AgentSession, type ModelRuntime, type ExtensionAPI, type ExtensionError, type CustomMessageEntryDraft } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
@@ -77,6 +77,7 @@ export class NativeChildFactory implements ChildRuntimeFactory {
     } else {
       manager = SessionManager.create(record.cwd, directory);
       // Persist the native header so preflight failures also have a native transcript.
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
       const fd = openSync(manager.getSessionFile()!, "wx", 0o600);
       try { writeFileSync(fd, `${JSON.stringify(manager.getHeader())}\n`); fsyncSync(fd); }
       finally { closeSync(fd); }
