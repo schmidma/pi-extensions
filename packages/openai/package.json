@@ -9,8 +9,7 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/pi-openai-fast-mode/index.ts",
-      "./extensions/usage.ts"
+      "./extensions/index.ts"
     ],
     "skills": [],
     "prompts": [],

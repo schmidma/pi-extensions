@@ -12,7 +12,7 @@
     "test:open-sessions": "node --test packages/open-sessions/test/*.test.mjs",
     "test:host": "node --test tests/pi-host.test.mjs",
     "test:later": "node --test packages/later/extensions/later/*.test.ts",
-    "test:ui": "bun test --preload ./packages/subagents/tests/host-runtime.ts ./packages/terminal-ui/extensions ./packages/session-naming/extensions",
+    "test:ui": "bun test --preload ./packages/subagents/tests/host-runtime.ts ./packages/terminal-ui/extensions ./packages/session-naming/extensions ./packages/openai/tests",
     "test:rewrite": "bun test ./packages/prompt-rewrite/extensions",
     "test:model-extensions": "bun test ./tests/model-extensions.test.ts",
     "test:copy-code": "node --test packages/copy-code/extensions/copy-code/index.test.mjs",
