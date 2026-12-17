@@ -4,6 +4,7 @@ Independent local packages for Pi.
 
 | Package | Purpose |
 | --- | --- |
+| [background-bash](packages/background-bash/README.md) | Run bash commands in the background with live output (POSIX only) |
 | [completion-keys](packages/completion-keys/README.md) | Completion shortcuts |
 | [copy-code](packages/copy-code/README.md) | Copy code blocks from assistant responses |
 | [later](packages/later/README.md) | Private saved items |
@@ -26,9 +27,9 @@ Local packages load from this checkout, without copying. External configuration
 and data paths below default to `~/.pi/agent`; if `PI_CODING_AGENT_DIR` is set,
 use that directory instead in all package guides.
 
-Tests require Node with TypeScript and `node:sqlite` support, plus Bun.
-On Linux, open-sessions tests also require util-linux `flock` on `PATH`.
-Copy-code, open-sessions, subagent, and tool-replay tests also require Pi installed on `PATH`:
+To run the full suite, install Node with TypeScript and `node:sqlite` support,
+Bun, and Pi (`pi` on `PATH`). The background-bash tests use `/bin/bash`.
+On Linux, the open-sessions tests also require util-linux `flock` on `PATH`.
 
 ```sh
 npm test
