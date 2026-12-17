@@ -65,7 +65,7 @@ export function nativeTool(name: string, id: string, args: unknown, renderers: T
 }
 
 /** Image protocols are not line-safe. Reject an entire rendered row before viewport clipping. */
-export function safeTextLines(lines: string[]): string[] {
+export function safeTextLines(lines: readonly string[]): string[] {
   if (/(?:\x1b[P_]|\x1b\]1337;|[\u0090\u009f]|\u009d1337;)/.test(lines.join("\n"))) {
     return ["[Image/control output omitted in preview]"];
   }

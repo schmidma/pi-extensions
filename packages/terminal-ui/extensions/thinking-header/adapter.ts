@@ -69,7 +69,7 @@ export function installThinkingHeader(
 	// Cache by view, source text and completion, not message identity (stream updates can clone it).
 	const cache = new WeakMap<AssistantMessageComponent, { text: string; finished: boolean; headings: string[] }[]>();
 
-	function render(this: AssistantMessageComponent, width: number): string[] {
+	function render(this: AssistantMessageComponent, width: number): readonly string[] {
 		const current = active();
 		const view = this as unknown as AssistantInternals;
 		if (!view.lastMessage || view.hiddenThinkingLabel !== "Thinking..." ||
